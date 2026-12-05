@@ -23,7 +23,7 @@ Eclipse runs Roblox's official Android x86-64 client natively on Linux, with a s
 flatpak install --user https://kuenec.github.io/Eclipse/io.github.kuenec.Eclipse.flatpakref
 ```
 
-To update Eclipse later, close it and run:
+Eclipse updates itself when it starts, once your desktop has asked whether it may. To update by hand:
 
 ```bash
 flatpak update --user io.github.kuenec.Eclipse

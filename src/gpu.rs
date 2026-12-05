@@ -468,6 +468,10 @@ fn device_warnings(devices: &[DeviceSummary], choice: Choice) -> Vec<Warning> {
     }]
 }
 
+pub fn nvidia_flatpak_driver_missing() -> bool {
+    missing_nvidia_driver().is_some()
+}
+
 fn missing_nvidia_driver() -> Option<Warning> {
     nvidia_flatpak_gap().unwrap_or_else(|error| {
         tracing::warn!(%error, "the Flatpak NVIDIA driver is not checked");

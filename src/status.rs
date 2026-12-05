@@ -14,6 +14,8 @@ pub enum Progress {
     Transfer { done: u64, total: Option<u64> },
 
     Extraction { done: u64, total: u64 },
+
+    Installation { part: u32, parts: u32, percent: u32 },
 }
 
 impl Progress {
@@ -21,6 +23,11 @@ impl Progress {
         match self {
             Self::Transfer { done, total } => transfer_text(done, total),
             Self::Extraction { done, total } => progress_text("Prepared", done, Some(total)),
+            Self::Installation {
+                part,
+                parts,
+                percent,
+            } => format!("Part {} of {parts} ({percent}%)", part + 1),
         }
     }
 
@@ -28,6 +35,14 @@ impl Progress {
         let (done, total) = match self {
             Self::Transfer { done, total } => (done, total?),
             Self::Extraction { done, total } => (done, total),
+            Self::Installation {
+                part,
+                parts,
+                percent,
+            } => (
+                u64::from(part) * 100 + u64::from(percent),
+                u64::from(parts) * 100,
+            ),
         };
         (total > 0).then_some((done, total))
     }
@@ -168,6 +183,17 @@ mod tests {
             total: None,
         };
         assert_eq!(unsized_download.bar(), None);
+    }
+
+    #[test]
+    fn an_installation_reports_its_part_and_fills_the_bar_across_all_parts() {
+        let second_of_four = Progress::Installation {
+            part: 1,
+            parts: 4,
+            percent: 50,
+        };
+        assert_eq!(second_of_four.text(), "Part 2 of 4 (50%)");
+        assert_eq!(second_of_four.bar(), Some((150, 400)));
     }
 
     #[test]

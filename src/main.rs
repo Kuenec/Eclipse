@@ -36,6 +36,7 @@ mod bug_report;
 mod desktop_integration;
 mod doctor;
 mod instance_control;
+mod self_update;
 #[cfg(test)]
 #[path = "../tests/support/stub_script.rs"]
 mod stub_script;
@@ -43,6 +44,7 @@ mod supervisor;
 
 use desktop_integration::Packaging;
 use instance_control::{ClientLock, HandOff, LaunchSlot, Request, RUNTIME_DIR};
+use self_update::StartedBy;
 use supervisor::Supervision;
 
 const CLIENT_SETTINGS_REDIRECT_ACTIVE_ENV: &str = "ECLIPSE_CLIENT_SETTINGS_REDIRECT_ACTIVE";
@@ -102,6 +104,8 @@ COMMANDS:
                 With roblox_auto_update set to false in config.json, only `update`,
                 `run --check-update` and a first install download Roblox.
                 A new Roblox that fails to start twice is replaced by the version kept before it.
+                In Flatpak, a start first asks Flatpak for a newer Eclipse at most every 6 hours,
+                installs it and starts again in it.
                 PATH may be an APK file or a directory holding base.apk and
                 {split}. Only one Roblox client runs at a time; running it
                 again asks its window to come to the front.
@@ -162,6 +166,7 @@ fn main() -> ExitCode {
         }
     };
     let launch_link = take_launch_link();
+    let started_by = StartedBy::take_from_environment();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let launch = match LaunchCommand::parse(&args, launch_link) {
         Ok(launch) => launch,
@@ -177,7 +182,7 @@ fn main() -> ExitCode {
         if matches!(launch, LaunchCommand::Link(_)) && args[0] != LAUNCH_LINK_COMMAND {
             return restart_without_link_arguments(&launch);
         }
-        return start_client(&launch);
+        return start_client(&launch, started_by);
     }
     let command = args.first().map(|command| command.to_string_lossy());
     let command = command.as_deref();
@@ -571,9 +576,10 @@ fn restart(launch: &LaunchCommand, token: Option<&Token>) -> std::io::Error {
     eclipse.exec()
 }
 
-fn start_client(launch: &LaunchCommand) -> ExitCode {
+fn start_client(launch: &LaunchCommand, started_by: StartedBy) -> ExitCode {
     match hand_off_before_restart(launch) {
-        Ok(HandOff::Boot) => supervise(launch),
+        Ok(HandOff::Boot) => self_update::update_before_launch(launch, started_by)
+            .unwrap_or_else(|| supervise(launch)),
         Ok(HandOff::Delivered) => ExitCode::SUCCESS,
         Ok(HandOff::InExperience) => ask_to_leave(launch),
         Err(error) => {
