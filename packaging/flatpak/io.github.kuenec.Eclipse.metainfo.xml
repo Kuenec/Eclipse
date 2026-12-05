@@ -24,7 +24,7 @@
   <screenshots>
     <screenshot type="default">
       <caption>The launch window downloading the official Roblox client</caption>
-      <image>https://raw.githubusercontent.com/Kuenec/Eclipse/v0.1.26/packaging/flatpak/screenshots/first-launch.png</image>
+      <image>https://raw.githubusercontent.com/Kuenec/Eclipse/v0.1.27/packaging/flatpak/screenshots/first-launch.png</image>
     </screenshot>
   </screenshots>
   <url type="homepage">https://github.com/Kuenec/Eclipse</url>
@@ -57,6 +57,22 @@
     <color type="primary" scheme_preference="dark">#9e391b</color>
   </branding>
   <releases>
+    <release version="0.1.27" date="2026-12-05">
+      <description>
+        <ul>
+          <li>
+            Eclipse updates itself. When it starts, it asks Flatpak for a newer Eclipse at most
+            every six hours, installs it and starts again in the new version. Your desktop asks
+            once whether it may.
+          </li>
+          <li>
+            After an NVIDIA driver update on your system, the same check installs the matching
+            Flatpak driver when the GNOME runtime is installed next to Eclipse. Without that
+            driver Roblox draws on the CPU and is very slow.
+          </li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.26" date="2026-11-23">
       <description>
         <ul>
