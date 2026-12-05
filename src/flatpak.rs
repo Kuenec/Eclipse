@@ -1,5 +1,7 @@
 use std::fmt;
 
+pub mod update;
+
 pub const INFO_PATH: &str = "/.flatpak-info";
 
 pub fn info_value<'a>(info: &'a str, group: &str, key: &str) -> Option<&'a str> {

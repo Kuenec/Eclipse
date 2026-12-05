@@ -233,15 +233,19 @@ impl LaunchWindow {
             }
             self.pump(None);
         };
-        let token = self.activation_token().and_then(|token| {
+        let token = self.activation();
+        self.screen.content.prompt = None;
+        Ok(Answered { answer, token })
+    }
+
+    pub fn activation(&mut self) -> Option<Token> {
+        self.activation_token().and_then(|token| {
             Token::parse(token.into_raw())
                 .inspect_err(|error| {
                     tracing::warn!(%error, "the compositor's activation token cannot be passed on");
                 })
                 .ok()
-        });
-        self.screen.content.prompt = None;
-        Ok(Answered { answer, token })
+        })
     }
 
     pub fn close(&mut self) {

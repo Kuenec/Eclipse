@@ -17,6 +17,12 @@ This accepts the two APKs, a folder holding them, or an `.apks`, `.xapk` or `.ap
 > [!WARNING]
 > Google may restrict accounts that use unofficial Play clients. Use a secondary account.
 
+## Updating Eclipse
+
+When Eclipse starts, it asks Flatpak for a newer Eclipse at most every six hours, and at once when your NVIDIA driver has no matching Flatpak driver. Flatpak installs what it finds, along with the GNOME runtime and GPU drivers that sit in the same installation, and Eclipse starts again in the new version. If Flatpak has not answered within three seconds, Roblox starts and the update is used from the next start.
+
+The first time, your desktop asks whether Eclipse may update itself. `flatpak permission-set flatpak updates io.github.kuenec.Eclipse no` turns this off, and `yes` turns it on again. A release that needs new permissions is left to `flatpak update`.
+
 ## Browser Play button
 
 If another app handles Roblox links, make Eclipse the default:

@@ -19,8 +19,12 @@ pub(crate) const PORTAL_OBJECT: &str = "/org/freedesktop/portal/desktop";
 pub(crate) const OPEN_URI_HANDLE: &str = "/org/freedesktop/portal/desktop/request/mock/open_uri";
 pub(crate) const INHIBIT_HANDLE: &str = "/org/freedesktop/portal/desktop/request/mock/inhibit";
 pub(crate) const LAUNCHER_TOKEN: &str = "mock-launcher-token";
+pub(crate) const FLATPAK_PORTAL_OBJECT: &str = "/org/freedesktop/portal/Flatpak";
+pub(crate) const FLATPAK_PORTAL: &str = "org.freedesktop.portal.Flatpak";
+pub(crate) const UPDATE_MONITOR: &str = "org.freedesktop.portal.Flatpak.UpdateMonitor";
 
 const PORTAL_NAME: &str = "org.freedesktop.portal.Desktop";
+const SPAWNED_PID: u32 = 4242;
 const REQUEST_OBJECTS: &str = "/org/freedesktop/portal/desktop/request";
 const DYNAMIC_LAUNCHER: &str = "org.freedesktop.portal.DynamicLauncher";
 const CALL_WAIT: Duration = Duration::from_secs(10);
@@ -112,7 +116,15 @@ impl Drop for TestBus {
 pub(crate) enum Replies {
     Answer { game_mode: i32 },
     Launcher(Dialog),
+    Update(&'static [UpdateReport]),
     Never,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct UpdateReport {
+    pub(crate) status: u32,
+    pub(crate) part: Option<[u32; 3]>,
+    pub(crate) error: Option<[&'static str; 2]>,
 }
 
 #[derive(Clone, Copy)]
@@ -171,10 +183,12 @@ impl MockPortal {
         let stopping = Arc::clone(&stop);
         let server = std::thread::spawn(move || {
             let connection = Connection::new_address(&address).expect("connect the mock portal");
-            let owned = connection
-                .request_name(PORTAL_NAME, false, true, true)
-                .expect("ask for the portal name");
-            assert_eq!(owned, RequestNameReply::PrimaryOwner);
+            for name in [PORTAL_NAME, FLATPAK_PORTAL] {
+                let owned = connection
+                    .request_name(name, false, true, true)
+                    .expect("ask for the portal name");
+                assert_eq!(owned, RequestNameReply::PrimaryOwner);
+            }
             connection.start_receive(
                 MatchRule::new_method_call(),
                 Box::new(move |call, connection| {
@@ -237,6 +251,7 @@ fn answer(
         Replies::Never => Vec::new(),
         Replies::Answer { game_mode } => answers_to(&call, game_mode, None),
         Replies::Launcher(dialog) => answers_to(&call, 0, Some(dialog)),
+        Replies::Update(reports) => update_answers_to(&call, reports),
     };
     recorded
         .send(PortalCall::record(call))
@@ -320,6 +335,58 @@ fn answers_to(call: &Message, game_mode: i32, launcher: Option<Dialog>) -> Vec<M
             "the mock portal does not implement this method",
         )],
     }
+}
+
+fn update_answers_to(call: &Message, reports: &[UpdateReport]) -> Vec<Message> {
+    let interface = call.interface().map(|interface| interface.to_string());
+    let member = call.member().map(|member| member.to_string());
+    match (interface.as_deref(), member.as_deref()) {
+        (Some(FLATPAK_PORTAL), Some("CreateUpdateMonitor")) => {
+            let sender = call.sender().expect("the call has a sender");
+            let monitor = format!(
+                "{FLATPAK_PORTAL_OBJECT}/update_monitor/{}/mock",
+                sender.trim_start_matches(':').replace('.', "_")
+            );
+            vec![call.return_with_args((dbus::Path::from(monitor),))]
+        }
+        (Some(UPDATE_MONITOR), Some("Update")) => std::iter::once(call.method_return())
+            .chain(reports.iter().map(|report| progress(call, report)))
+            .collect(),
+        (Some(FLATPAK_PORTAL), Some("Spawn")) => vec![call.return_with_args((SPAWNED_PID,))],
+        _ => vec![error(
+            call,
+            "org.freedesktop.DBus.Error.UnknownMethod",
+            "the mock Flatpak portal does not implement this method",
+        )],
+    }
+}
+
+fn progress(call: &Message, report: &UpdateReport) -> Message {
+    let number =
+        |key: &str, value: u32| (key.to_owned(), Variant(Box::new(value) as Box<dyn RefArg>));
+    let text = |key: &str, value: &str| {
+        (
+            key.to_owned(),
+            Variant(Box::new(value.to_owned()) as Box<dyn RefArg>),
+        )
+    };
+    let mut info = PropMap::from([number("status", report.status)]);
+    if let Some([part, parts, percent]) = report.part {
+        info.extend([
+            number("op", part),
+            number("n_ops", parts),
+            number("progress", percent),
+        ]);
+    }
+    if let Some([name, message]) = report.error {
+        info.extend([text("error", name), text("error_message", message)]);
+    }
+    let path = call.path().expect("the Update call names its monitor");
+    let mut signal = Message::new_signal(path.to_string(), UPDATE_MONITOR, "Progress")
+        .expect("build the Progress signal")
+        .append1(info);
+    signal.set_destination(call.sender());
+    signal
 }
 
 fn response(call: &Message, handle: &str, code: u32, results: PropMap) -> Message {

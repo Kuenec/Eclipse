@@ -11,13 +11,16 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use dbus::arg::{PropMap, Variant};
+use eclipse::flatpak::update::{start_newest, update, Outcome, UpdateError};
 use eclipse::portal::{
     ExternalUri, IdleInhibit, LauncherChoice, Notice, NoticeId, PortalError, PortalRequest,
     PortalSession, PortalWorker, SteamKeyboard, SteamKeyboardMode,
 };
 use eclipse::shortcut::{Launcher, PlaceShortcut};
+use eclipse::status::Progress;
 use mock_portal::{
-    Dialog, MockPortal, Replies, TestBus, INHIBIT_HANDLE, LAUNCHER_TOKEN, PORTAL_OBJECT,
+    Dialog, MockPortal, Replies, TestBus, UpdateReport, FLATPAK_PORTAL, FLATPAK_PORTAL_OBJECT,
+    INHIBIT_HANDLE, LAUNCHER_TOKEN, PORTAL_OBJECT, UPDATE_MONITOR,
 };
 
 const FLUSH_WAIT: Duration = Duration::from_secs(10);
@@ -550,6 +553,188 @@ impl Drop for PlatformTestRoot {
             removed.expect("remove the platform test dir");
         }
     }
+}
+
+const NOTHING_NEWER: UpdateReport = UpdateReport {
+    status: 1,
+    part: None,
+    error: None,
+};
+
+const fn installing(part: u32, parts: u32, percent: u32) -> UpdateReport {
+    UpdateReport {
+        status: 0,
+        part: Some([part, parts, percent]),
+        error: None,
+    }
+}
+
+fn updated(reports: &'static [UpdateReport]) -> (Result<Outcome, UpdateError>, Vec<Progress>) {
+    let bus = TestBus::start();
+    let portal = MockPortal::serve(&bus, Replies::Update(reports));
+    let mut shown = Vec::new();
+    let outcome = update(&bus.address(), |progress| shown.push(progress));
+    let created = portal.next_call();
+    assert_eq!(
+        (
+            created.path.as_str(),
+            created.interface.as_str(),
+            created.member.as_str(),
+            created.signature.as_str()
+        ),
+        (
+            FLATPAK_PORTAL_OBJECT,
+            FLATPAK_PORTAL,
+            "CreateUpdateMonitor",
+            "a{sv}"
+        )
+    );
+    let asked = portal.next_call();
+    assert!(
+        asked
+            .path
+            .starts_with(&format!("{FLATPAK_PORTAL_OBJECT}/update_monitor/")),
+        "{}",
+        asked.path
+    );
+    assert_eq!(
+        (
+            asked.interface.as_str(),
+            asked.member.as_str(),
+            asked.signature.as_str()
+        ),
+        (UPDATE_MONITOR, "Update", "sa{sv}")
+    );
+    let (parent, options): (&str, PropMap) = asked.message.read2().expect("Update args");
+    assert!(parent.is_empty() && options.is_empty());
+    portal.assert_no_call();
+    (outcome, shown)
+}
+
+#[test]
+fn an_update_check_that_finds_nothing_newer_installs_nothing() {
+    let (outcome, shown) = updated(&[NOTHING_NEWER]);
+    assert_eq!(outcome.expect("the check completes"), Outcome::UpToDate);
+    assert_eq!(shown, []);
+}
+
+#[test]
+fn an_update_reports_each_part_until_flatpak_says_it_is_installed() {
+    const TWO_PARTS: &[UpdateReport] = &[
+        installing(0, 2, 0),
+        installing(0, 2, 100),
+        installing(1, 2, 40),
+        UpdateReport {
+            status: 2,
+            part: Some([1, 2, 100]),
+            error: None,
+        },
+    ];
+    let (outcome, shown) = updated(TWO_PARTS);
+    assert_eq!(outcome.expect("the update installs"), Outcome::Updated);
+    let part = |part, percent| Progress::Installation {
+        part,
+        parts: 2,
+        percent,
+    };
+    assert_eq!(shown, [part(0, 0), part(0, 100), part(1, 40)]);
+}
+
+#[test]
+fn a_refused_update_reports_flatpaks_reason() {
+    let (outcome, shown) = updated(&[UpdateReport {
+        status: 3,
+        part: None,
+        error: Some([
+            "org.freedesktop.DBus.Error.AccessDenied",
+            "Application update not allowed",
+        ]),
+    }]);
+    let error = outcome.expect_err("the update is refused");
+    assert_eq!(
+        error.to_string(),
+        "Application update not allowed (org.freedesktop.DBus.Error.AccessDenied)"
+    );
+    assert_eq!(shown, []);
+}
+
+#[test]
+fn an_update_status_flatpak_never_defined_is_an_error() {
+    let (outcome, _) = updated(&[UpdateReport {
+        status: 9,
+        part: None,
+        error: None,
+    }]);
+    assert!(
+        matches!(outcome, Err(UpdateError::UnknownStatus(Some(9)))),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn without_the_flatpak_portal_the_update_names_the_call_that_failed() {
+    let bus = TestBus::start();
+    let error = update(&bus.address(), |_| {}).expect_err("no portal answers");
+    let text = error.to_string();
+    assert!(
+        text.starts_with("org.freedesktop.portal.Flatpak.CreateUpdateMonitor failed: "),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_updated_eclipse_starts_as_the_newest_version_with_the_same_launch() {
+    let bus = TestBus::start();
+    let portal = MockPortal::serve(&bus, Replies::Update(&[]));
+    let mut eclipse = Command::new("/app/bin/eclipse");
+    eclipse
+        .arg("__launch-link")
+        .env("ECLIPSE_LAUNCH_LINK", "roblox://placeId=1818")
+        .env("ECLIPSE_STARTED_BY_UPDATE", "1");
+
+    start_newest(&bus.address(), &eclipse).expect("Spawn succeeds");
+
+    let call = portal.next_call();
+    assert_eq!(
+        (
+            call.path.as_str(),
+            call.interface.as_str(),
+            call.member.as_str()
+        ),
+        (FLATPAK_PORTAL_OBJECT, FLATPAK_PORTAL, "Spawn")
+    );
+    assert_eq!(call.signature, "ayaaya{uh}a{ss}ua{sv}");
+    type Spawn = (
+        Vec<u8>,
+        Vec<Vec<u8>>,
+        HashMap<u32, OwnedFd>,
+        HashMap<String, String>,
+        u32,
+        PropMap,
+    );
+    let (directory, argv, streams, environment, flags, options): Spawn =
+        call.message.read_all().expect("Spawn args");
+    assert_eq!(directory, b"\0");
+    assert_eq!(
+        argv,
+        [b"/app/bin/eclipse\0".to_vec(), b"__launch-link\0".to_vec()]
+    );
+    let mut passed: Vec<u32> = streams.keys().copied().collect();
+    passed.sort_unstable();
+    assert_eq!(passed, [0, 1, 2]);
+    assert_eq!(
+        environment,
+        HashMap::from([
+            (
+                "ECLIPSE_LAUNCH_LINK".to_owned(),
+                "roblox://placeId=1818".to_owned()
+            ),
+            ("ECLIPSE_STARTED_BY_UPDATE".to_owned(), "1".to_owned()),
+        ])
+    );
+    assert_eq!(flags, 2, "only FLATPAK_SPAWN_FLAGS_LATEST_VERSION is set");
+    assert!(options.is_empty());
+    portal.assert_no_call();
 }
 
 fn platform_test_can_boot() -> bool {
