@@ -3,13 +3,13 @@ use std::fmt;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Mutex, PoisonError};
 
+use aws_lc_rs::digest::{digest, SHA1_FOR_LEGACY_USE_ONLY};
 use jni::errors::LogErrorAndDefault;
 use jni::objects::JObject;
 use jni::strings::JNIStr;
 use jni::sys::{jboolean, jint, jlong};
 use jni::vm::JavaVM;
 use jni::{jni_sig, jni_str, Env, EnvUnowned, JValue, NativeMethod};
-use ring::digest::{digest, SHA1_FOR_LEGACY_USE_ONLY};
 
 use super::appsflyer_statics::{self, AppsFlyerStatics};
 use super::engine_input::{

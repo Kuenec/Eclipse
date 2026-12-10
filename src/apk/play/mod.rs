@@ -9,7 +9,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use ring::digest::{Context, SHA256};
+use aws_lc_rs::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 
 use super::proto::{
@@ -303,10 +303,11 @@ impl<'a> Session<'a> {
 
     fn acquire(&self, version: VersionCode) -> Result<(), PlayError> {
         const STEP: &str = "the Roblox library request";
-        let nonce =
-            ring::rand::generate::<[u8; ACQUIRE_NONCE_BYTES]>(&ring::rand::SystemRandom::new())
-                .map_err(|_| PlayError::Random)?
-                .expose();
+        let nonce = aws_lc_rs::rand::generate::<[u8; ACQUIRE_NONCE_BYTES]>(
+            &aws_lc_rs::rand::SystemRandom::new(),
+        )
+        .map_err(|_| PlayError::Random)?
+        .expose();
         let body = acquire_request(version, &nonce);
         let response = self
             .store_headers(self.agent.post(format!("{FDFE_URL}/acquire")))
@@ -1254,7 +1255,7 @@ mod tests {
             file: BASE_APK,
             url: "https://play.googleapis.com/download".to_owned(),
             size,
-            sha256: ring::digest::digest(&SHA256, body)
+            sha256: aws_lc_rs::digest::digest(&SHA256, body)
                 .as_ref()
                 .try_into()
                 .unwrap(),

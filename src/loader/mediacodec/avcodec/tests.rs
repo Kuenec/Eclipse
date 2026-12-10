@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use ring::digest::{Context, SHA256};
+use aws_lc_rs::digest::{Context, SHA256};
 
 use super::*;
 use crate::loader::log_capture::formatted_log;

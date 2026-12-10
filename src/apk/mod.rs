@@ -27,8 +27,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use aws_lc_rs::digest::{Context, SHA256};
 use crc32fast::Hasher as Crc32;
-use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 use zip::{CompressionMethod, ZipArchive};
 

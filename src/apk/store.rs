@@ -5,8 +5,8 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::digest::SHA1_OUTPUT_LEN;
 use eclipse_config::temp_file::{self, TempFile};
-use ring::digest::SHA1_OUTPUT_LEN;
 use serde::{Deserialize, Serialize};
 use zip::read::{ArchiveOffset, Config};
 use zip::result::ZipError;

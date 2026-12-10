@@ -394,7 +394,8 @@ fn a_launch_while_roblox_runs_is_handed_to_it_with_no_link_in_its_arguments() {
         .create(&socket_dir)
         .unwrap();
     let lock_root = app_data.canonicalize().unwrap();
-    let digest = ring::digest::digest(&ring::digest::SHA256, lock_root.as_os_str().as_bytes());
+    let digest =
+        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, lock_root.as_os_str().as_bytes());
     let hash: String = digest.as_ref()[..8]
         .iter()
         .map(|byte| format!("{byte:02x}"))

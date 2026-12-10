@@ -6,8 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes::cipher::{Array, BlockCipherDecrypt as _, KeyInit as _};
 use aes::Aes128;
+use aws_lc_rs::digest::{digest, SHA256};
 use libsqlite3_sys as ffi;
-use ring::digest::{digest, SHA256};
 
 use super::proto::{CookieExpiry, SameSite, StoredCookie};
 
@@ -209,8 +209,8 @@ impl CookieRow {
 
 fn obfuscation_cipher() -> Aes128 {
     let mut key = [0u8; AES_BLOCK];
-    ring::pbkdf2::derive(
-        ring::pbkdf2::PBKDF2_HMAC_SHA1,
+    aws_lc_rs::pbkdf2::derive(
+        aws_lc_rs::pbkdf2::PBKDF2_HMAC_SHA1,
         NonZeroU32::MIN,
         OBFUSCATION_SALT,
         OBFUSCATION_PASSWORD,
