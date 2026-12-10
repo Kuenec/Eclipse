@@ -48,6 +48,17 @@ impl ServerEvent {
             | (_, Facility::Other) => false,
         }
     }
+
+    fn may_unpin_streams(&self, direction: Direction) -> bool {
+        match (self.event, self.on) {
+            (EventKind::Change, Facility::Server) => true,
+            (EventKind::Remove, Facility::Sink) => direction == Direction::Output,
+            (EventKind::Remove, Facility::Source) => direction == Direction::Input,
+            (EventKind::New | EventKind::Change, Facility::Sink | Facility::Source)
+            | (EventKind::New | EventKind::Remove, Facility::Server)
+            | (_, Facility::Other) => false,
+        }
+    }
 }
 
 impl DeviceChanges {
@@ -70,7 +81,7 @@ impl DeviceChanges {
         })
     }
 
-    fn next(&mut self) -> Result<(), String> {
+    fn next(&mut self) -> Result<ServerEvent, String> {
         loop {
             let line = match self.events.next() {
                 Some(Ok(line)) => line,
@@ -81,7 +92,7 @@ impl DeviceChanges {
             };
             let event: ServerEvent = parse_json(line.as_bytes(), "subscribe")?;
             if event.moves_devices() {
-                return Ok(());
+                return Ok(event);
             }
         }
     }
@@ -149,17 +160,50 @@ impl Standing {
             (Some(_), _) => Self::Listed,
         }
     }
+}
 
-    fn reopens_streams(self, now: Self) -> bool {
-        now == Self::Listed && self != Self::Listed
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pinning {
+    Pinned,
+    MaybeUnpinned,
+}
+
+impl Pinning {
+    fn seen(standing: Standing) -> Self {
+        match standing {
+            Standing::Listed => Self::Pinned,
+            Standing::Missing | Standing::SystemDefault => Self::MaybeUnpinned,
+        }
     }
 }
 
-fn standings(chosen: &[(Direction, DeviceName)], devices: &SoundDevices) -> Vec<Standing> {
-    chosen
-        .iter()
-        .map(|(direction, name)| Standing::of(devices.of(*direction), name))
-        .collect()
+struct ChosenDevice {
+    direction: Direction,
+    name: DeviceName,
+    pinning: Pinning,
+}
+
+impl ChosenDevice {
+    fn new(direction: Direction, name: DeviceName, devices: &SoundDevices) -> Self {
+        let pinning = Pinning::seen(Standing::of(devices.of(direction), &name));
+        Self {
+            direction,
+            name,
+            pinning,
+        }
+    }
+
+    fn heard(&mut self, event: &ServerEvent) {
+        if event.may_unpin_streams(self.direction) {
+            self.pinning = Pinning::MaybeUnpinned;
+        }
+    }
+
+    fn reopens_streams(&mut self, devices: &SoundDevices) -> bool {
+        let was = self.pinning;
+        self.pinning = Pinning::seen(Standing::of(devices.of(self.direction), &self.name));
+        was == Pinning::MaybeUnpinned && self.pinning == Pinning::Pinned
+    }
 }
 
 fn chosen_targets() -> Vec<(Direction, DeviceName)> {
@@ -177,7 +221,7 @@ pub fn follow_chosen_devices(reopen: fn(Direction)) {
     let follower = std::thread::Builder::new()
         .name(FOLLOWER_THREAD.to_owned())
         .spawn(move || {
-            if let Err(error) = follow(&chosen, reopen) {
+            if let Err(error) = follow(chosen, reopen) {
                 tracing::warn!(
                     target: LOG_TARGET,
                     "Roblox stops following the chosen sound devices: {error}"
@@ -192,11 +236,18 @@ pub fn follow_chosen_devices(reopen: fn(Direction)) {
     }
 }
 
-fn follow(chosen: &[(Direction, DeviceName)], reopen: fn(Direction)) -> Result<(), String> {
+fn follow(chosen: Vec<(Direction, DeviceName)>, reopen: fn(Direction)) -> Result<(), String> {
     let mut changes = DeviceChanges::subscribe()?;
-    let mut before = standings(chosen, &query()?.devices);
+    let devices = query()?.devices;
+    let mut chosen: Vec<ChosenDevice> = chosen
+        .into_iter()
+        .map(|(direction, name)| ChosenDevice::new(direction, name, &devices))
+        .collect();
     loop {
-        changes.next()?;
+        let event = changes.next()?;
+        for device in &mut chosen {
+            device.heard(&event);
+        }
         let devices = match query() {
             Ok(server) => server.devices,
             Err(error) => {
@@ -207,19 +258,18 @@ fn follow(chosen: &[(Direction, DeviceName)], reopen: fn(Direction)) -> Result<(
                 continue;
             }
         };
-        let now = standings(chosen, &devices);
-        for ((direction, name), (was, is)) in chosen.iter().zip(before.iter().zip(&now)) {
-            if was.reopens_streams(*is) {
+        for device in &mut chosen {
+            if device.reopens_streams(&devices) {
                 tracing::info!(
                     target: LOG_TARGET,
-                    "Roblox reopens its {} on {} \"{name}\"",
-                    noun(*direction),
-                    SettingKey::audio_device(*direction).name()
+                    "Roblox reopens its {} on {} \"{}\"",
+                    noun(device.direction),
+                    SettingKey::audio_device(device.direction).name(),
+                    device.name
                 );
-                reopen(*direction);
+                reopen(device.direction);
             }
         }
-        before = now;
     }
 }
 
@@ -292,19 +342,87 @@ mod tests {
     }
 
     #[test]
-    fn streams_reopen_when_the_chosen_device_returns_or_stops_being_the_default() {
-        let all = [Standing::Missing, Standing::Listed, Standing::SystemDefault];
-        let reopening: Vec<(Standing, Standing)> = all
-            .iter()
-            .flat_map(|was| all.iter().map(move |is| (*was, *is)))
-            .filter(|(was, is)| was.reopens_streams(*is))
-            .collect();
+    fn removed_devices_and_default_changes_may_unpin_the_streams() {
+        let events = [
+            r#"{"index":57,"event":"new","on":"sink"}"#,
+            r#"{"index":57,"event":"change","on":"sink"}"#,
+            r#"{"index":57,"event":"remove","on":"sink"}"#,
+            r#"{"index":58,"event":"remove","on":"source"}"#,
+            r#"{"index":4294967295,"event":"change","on":"server"}"#,
+            r#"{"index":12,"event":"remove","on":"sink-input"}"#,
+        ];
+        let unpinning = |direction| -> Vec<&str> {
+            events
+                .into_iter()
+                .filter(|line| event(line).may_unpin_streams(direction))
+                .collect()
+        };
         assert_eq!(
-            reopening,
+            unpinning(Direction::Output),
             [
-                (Standing::Missing, Standing::Listed),
-                (Standing::SystemDefault, Standing::Listed),
+                r#"{"index":57,"event":"remove","on":"sink"}"#,
+                r#"{"index":4294967295,"event":"change","on":"server"}"#,
             ]
         );
+        assert_eq!(
+            unpinning(Direction::Input),
+            [
+                r#"{"index":58,"event":"remove","on":"source"}"#,
+                r#"{"index":4294967295,"event":"change","on":"server"}"#,
+            ]
+        );
+    }
+
+    const DEFAULTS_CHANGED: &str = r#"{"index":4294967295,"event":"change","on":"server"}"#;
+
+    fn event(line: &str) -> ServerEvent {
+        serde_json::from_str(line).expect("a pactl event")
+    }
+
+    fn outputs(names: &[&str], system_default: &str) -> SoundDevices {
+        SoundDevices {
+            outputs: list(names, system_default),
+            inputs: list(&["microphone"], "microphone"),
+        }
+    }
+
+    #[test]
+    fn streams_reopen_when_the_chosen_device_returns_or_stops_being_the_default() {
+        let missing = outputs(&["speakers"], "speakers");
+        let listed = outputs(&["speakers", "headset"], "speakers");
+        let default = outputs(&["speakers", "headset"], "headset");
+        let mut chosen = ChosenDevice::new(Direction::Output, name("headset"), &listed);
+        let reopened: Vec<bool> = [
+            &listed, &missing, &missing, &listed, &listed, &default, &default, &listed, &listed,
+        ]
+        .into_iter()
+        .map(|devices| chosen.reopens_streams(devices))
+        .collect();
+        assert_eq!(
+            reopened,
+            [false, false, false, true, false, false, false, true, false]
+        );
+    }
+
+    #[test]
+    fn streams_reopen_after_a_default_change_no_query_saw() {
+        let listed = outputs(&["speakers", "headset"], "speakers");
+        let mut chosen = ChosenDevice::new(Direction::Output, name("headset"), &listed);
+        chosen.heard(&event(DEFAULTS_CHANGED));
+        chosen.heard(&event(DEFAULTS_CHANGED));
+        assert!(chosen.reopens_streams(&listed));
+        assert!(!chosen.reopens_streams(&listed));
+    }
+
+    #[test]
+    fn streams_reopen_after_the_chosen_device_left_and_returned_between_queries() {
+        let listed = outputs(&["speakers", "headset"], "speakers");
+        let mut chosen = ChosenDevice::new(Direction::Output, name("headset"), &listed);
+        chosen.heard(&event(r#"{"index":57,"event":"remove","on":"source"}"#));
+        chosen.heard(&event(r#"{"index":59,"event":"new","on":"sink"}"#));
+        assert!(!chosen.reopens_streams(&listed));
+        chosen.heard(&event(r#"{"index":57,"event":"remove","on":"sink"}"#));
+        chosen.heard(&event(r#"{"index":60,"event":"new","on":"sink"}"#));
+        assert!(chosen.reopens_streams(&listed));
     }
 }

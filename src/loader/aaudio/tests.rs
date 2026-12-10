@@ -2313,8 +2313,6 @@ const FOLLOW_LIMIT: Duration = Duration::from_secs(120);
 
 const MOVE_LIMIT: Duration = Duration::from_secs(10);
 
-const SETTLE: Duration = Duration::from_millis(500);
-
 struct ChildTest(Option<Child>);
 
 impl ChildTest {
@@ -2462,7 +2460,6 @@ fn unplug_and_replug_the_chosen_devices(fallback: &NullDevices) {
         "after the chosen devices are unplugged",
     );
     let other = NullDevices::create("other");
-    std::thread::sleep(SETTLE);
     let chosen = NullDevices::create("chosen");
     wait_for_streams_on(
         &mut player,
@@ -2470,7 +2467,6 @@ fn unplug_and_replug_the_chosen_devices(fallback: &NullDevices) {
         "after another device appears and the chosen ones are plugged in again",
     );
     chosen.make_system_default();
-    std::thread::sleep(SETTLE);
     fallback.make_system_default();
     wait_for_streams_on(
         &mut player,
