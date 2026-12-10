@@ -24,7 +24,7 @@
   <screenshots>
     <screenshot type="default">
       <caption>The launch window downloading the official Roblox client</caption>
-      <image>https://raw.githubusercontent.com/Kuenec/Eclipse/v0.1.27/packaging/flatpak/screenshots/first-launch.png</image>
+      <image>https://raw.githubusercontent.com/Kuenec/Eclipse/v0.1.28/packaging/flatpak/screenshots/first-launch.png</image>
     </screenshot>
   </screenshots>
   <url type="homepage">https://github.com/Kuenec/Eclipse</url>
@@ -57,6 +57,25 @@
     <color type="primary" scheme_preference="dark">#9e391b</color>
   </branding>
   <releases>
+    <release version="0.1.28" date="2026-12-10">
+      <description>
+        <ul>
+          <li>
+            Roblox's compressed textures are decoded on the graphics card instead of the
+            processor, so loading textures takes less processor time and less memory.
+          </li>
+          <li>
+            On a computer whose graphics cards all use NVIDIA's driver, Roblox loads only
+            NVIDIA's graphics drivers and no longer starts Mesa's software renderer as well.
+          </li>
+          <li>
+            Large blocks of memory Roblox frees go back to the system right away. Together
+            these changes save about 95 MiB at the Roblox login screen.
+          </li>
+          <li>Security update for serde_json, which reads the JSON Eclipse downloads.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.27" date="2026-12-05">
       <description>
         <ul>
