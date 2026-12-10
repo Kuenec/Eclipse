@@ -79,6 +79,7 @@ const BROWSER_LAUNCH_CONTEXT: &str = "eclipse browser launch";
 const LAUNCH_CHECK_BUDGET: Duration = Duration::from_secs(3);
 const BUG_REPORT_LIMIT: Duration = Duration::from_secs(10);
 const SETTINGS_APP: &str = "eclipse-settings";
+const GRAPHICS_DRIVERS_TARGET: &str = "eclipse::gpu";
 
 fn help() -> String {
     let split = Abi::HOST.split_apk();
@@ -782,10 +783,21 @@ fn supervise(launch: &LaunchCommand) -> ExitCode {
         }
     };
     let mut log = run.log;
-    let routing = eclipse::audio::Routing::plan(&eclipse_config::load().config);
+    let config = eclipse_config::load().config;
+    let routing = eclipse::audio::Routing::plan(&config);
     routing.apply(&mut client);
     if let Err(error) = routing.write_notes(&mut log) {
         eprintln!("eclipse: cannot write the sound devices to the log: {error}");
+    }
+    if let Some(drivers) = eclipse::gpu::drivers::NvidiaDrivers::find(config.vulkan_device) {
+        drivers.apply(&mut client);
+        if let Err(error) = log.record(
+            tracing::Level::INFO,
+            GRAPHICS_DRIVERS_TARGET,
+            &drivers.describe(),
+        ) {
+            eprintln!("eclipse: cannot write the graphics drivers to the log: {error}");
+        }
     }
     let output = supervisor::Output {
         stdout: std::io::stdout(),

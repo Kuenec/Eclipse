@@ -12,6 +12,7 @@ use crate::portal::{Notice, NoticeId, PortalError, PortalRequest};
 use crate::status::StatusSink;
 
 pub mod diagnosis;
+pub mod drivers;
 
 const NVIDIA: u32 = 0x10de;
 
