@@ -482,6 +482,15 @@ class DesktopWindowsTest(unittest.TestCase):
             "activeWorkspace": {"id": 11, "name": "11"},
             "specialWorkspace": {"id": -98, "name": "special:scratch"},
         },
+        {
+            "activeWorkspace": {
+                "address": "12",
+                "id": 12,
+                "type": "normal",
+                "name": "12",
+            },
+            "specialWorkspace": {"address": "", "type": "", "name": ""},
+        },
     ]
 
     def client(self, pid, klass, workspace_id, workspace_name):

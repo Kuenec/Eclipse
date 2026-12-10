@@ -678,13 +678,9 @@ def hyprctl_json(*arguments):
 
 
 def is_hidden(client, monitors):
-    shown = {monitor["activeWorkspace"]["id"] for monitor in monitors}
-    shown |= {monitor["specialWorkspace"]["id"] for monitor in monitors}
-    workspace = client["workspace"]
-    return (
-        workspace["name"].startswith(SPECIAL_WORKSPACE_PREFIX)
-        and workspace["id"] not in shown
-    )
+    shown = {monitor["specialWorkspace"]["name"] for monitor in monitors}
+    name = client["workspace"]["name"]
+    return name.startswith(SPECIAL_WORKSPACE_PREFIX) and name not in shown
 
 
 def is_watched(client, pids):
