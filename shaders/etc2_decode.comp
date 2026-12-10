@@ -1,0 +1,282 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Blocks {
+    uint blocks[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer Texels {
+    uint texels[];
+};
+
+layout(push_constant) uniform Region {
+    uint src_offset;
+    uint src_layer_stride;
+    uint dst_offset;
+    uint dst_layer_stride;
+    uint blocks_per_row;
+    uint width;
+    uint height;
+    uint block_words;
+} region;
+
+const int MODIFIERS[16] = int[](2, 8, 5, 17, 9, 29, 13, 42, 18, 60, 24, 80, 33, 106, 47, 183);
+
+const int DISTANCES[8] = int[](3, 6, 11, 16, 23, 32, 41, 64);
+
+const int EAC_MODIFIERS[128] = int[](
+    -3, -6, -9, -15, 2, 5, 8, 14,
+    -3, -7, -10, -13, 2, 6, 9, 12,
+    -2, -5, -8, -13, 1, 4, 7, 12,
+    -2, -4, -6, -13, 1, 3, 5, 12,
+    -3, -6, -8, -12, 2, 5, 7, 11,
+    -3, -7, -9, -11, 2, 6, 8, 10,
+    -4, -7, -8, -11, 3, 6, 7, 10,
+    -3, -5, -8, -11, 2, 4, 7, 10,
+    -2, -6, -8, -10, 1, 5, 7, 9,
+    -2, -5, -8, -10, 1, 4, 7, 9,
+    -2, -4, -8, -10, 1, 3, 7, 9,
+    -2, -5, -7, -10, 1, 4, 6, 9,
+    -3, -4, -7, -10, 2, 3, 6, 9,
+    -1, -2, -3, -10, 0, 1, 2, 9,
+    -4, -6, -8, -9, 3, 5, 7, 8,
+    -3, -5, -7, -9, 2, 4, 6, 8
+);
+
+const uint MODE_PALETTE = 0u;
+const uint MODE_PLANAR = 1u;
+
+uint big_endian(uint word) {
+    return (word >> 24) | ((word >> 8) & 0xFF00u) | ((word << 8) & 0xFF0000u) | (word << 24);
+}
+
+uvec2 block_word(uint at) {
+    return uvec2(big_endian(blocks[at]), big_endian(blocks[at + 1u]));
+}
+
+uint shifted(uvec2 word, uint shift) {
+    if (shift == 0u) {
+        return word.y;
+    }
+    if (shift < 32u) {
+        return (word.y >> shift) | (word.x << (32u - shift));
+    }
+    return word.x >> (shift - 32u);
+}
+
+uint bits(uvec2 word, uint high, uint count) {
+    return shifted(word, high + 1u - count) & ((1u << count) - 1u);
+}
+
+int extend4(uint v) {
+    return int(v * 17u);
+}
+
+int extend5(uint v) {
+    return int((v << 3) | (v >> 2));
+}
+
+int extend6(uint v) {
+    return int((v << 2) | (v >> 4));
+}
+
+int extend7(uint v) {
+    return int((v << 1) | (v >> 6));
+}
+
+int signed3(uint v) {
+    return v >= 4u ? int(v) - 8 : int(v);
+}
+
+ivec3 shade(ivec3 color, int delta) {
+    return clamp(color + ivec3(delta), ivec3(0), ivec3(255));
+}
+
+uint pixel_index(uvec2 word, uint x, uint y) {
+    uint i = x * 4u + y;
+    return ((word.y >> (15u + i)) & 2u) | ((word.y >> i) & 1u);
+}
+
+struct Colors {
+    uint mode;
+    bool top_bottom;
+    ivec3 palettes[8];
+    ivec3 origin;
+    ivec3 horizontal;
+    ivec3 vertical;
+};
+
+void modifier_palette(inout Colors colors, uint half_index, ivec3 color, uint table) {
+    int small = MODIFIERS[table * 2u];
+    int large = MODIFIERS[table * 2u + 1u];
+    uint base = half_index * 4u;
+    colors.palettes[base] = shade(color, small);
+    colors.palettes[base + 1u] = shade(color, large);
+    colors.palettes[base + 2u] = shade(color, -small);
+    colors.palettes[base + 3u] = shade(color, -large);
+}
+
+void shared_palette(inout Colors colors, ivec3 p0, ivec3 p1, ivec3 p2, ivec3 p3) {
+    for (uint half_index = 0u; half_index < 2u; half_index++) {
+        uint base = half_index * 4u;
+        colors.palettes[base] = p0;
+        colors.palettes[base + 1u] = p1;
+        colors.palettes[base + 2u] = p2;
+        colors.palettes[base + 3u] = p3;
+    }
+}
+
+Colors t_mode(uvec2 word) {
+    Colors colors;
+    colors.mode = MODE_PALETTE;
+    colors.top_bottom = false;
+    ivec3 first = ivec3(
+        extend4((bits(word, 60u, 2u) << 2) | bits(word, 57u, 2u)),
+        extend4(bits(word, 55u, 4u)),
+        extend4(bits(word, 51u, 4u))
+    );
+    ivec3 second = ivec3(
+        extend4(bits(word, 47u, 4u)),
+        extend4(bits(word, 43u, 4u)),
+        extend4(bits(word, 39u, 4u))
+    );
+    int d = DISTANCES[(bits(word, 35u, 2u) << 1) | bits(word, 32u, 1u)];
+    shared_palette(colors, shade(first, 0), shade(second, d), shade(second, 0), shade(second, -d));
+    return colors;
+}
+
+Colors h_mode(uvec2 word) {
+    Colors colors;
+    colors.mode = MODE_PALETTE;
+    colors.top_bottom = false;
+    uvec3 first4 = uvec3(
+        bits(word, 62u, 4u),
+        (bits(word, 58u, 3u) << 1) | bits(word, 52u, 1u),
+        (bits(word, 51u, 1u) << 3) | bits(word, 49u, 3u)
+    );
+    uvec3 second4 = uvec3(bits(word, 46u, 4u), bits(word, 42u, 4u), bits(word, 38u, 4u));
+    uint packed_first = (first4.x << 8) | (first4.y << 4) | first4.z;
+    uint packed_second = (second4.x << 8) | (second4.y << 4) | second4.z;
+    uint order = packed_first >= packed_second ? 1u : 0u;
+    int d = DISTANCES[(bits(word, 34u, 1u) << 2) | (bits(word, 32u, 1u) << 1) | order];
+    ivec3 first = ivec3(extend4(first4.x), extend4(first4.y), extend4(first4.z));
+    ivec3 second = ivec3(extend4(second4.x), extend4(second4.y), extend4(second4.z));
+    shared_palette(colors, shade(first, d), shade(first, -d), shade(second, d), shade(second, -d));
+    return colors;
+}
+
+Colors planar_mode(uvec2 word) {
+    Colors colors;
+    colors.mode = MODE_PLANAR;
+    colors.top_bottom = false;
+    colors.origin = ivec3(
+        extend6(bits(word, 62u, 6u)),
+        extend7((bits(word, 56u, 1u) << 6) | bits(word, 54u, 6u)),
+        extend6((bits(word, 48u, 1u) << 5) | (bits(word, 44u, 2u) << 3) | bits(word, 41u, 3u))
+    );
+    colors.horizontal = ivec3(
+        extend6((bits(word, 38u, 5u) << 1) | bits(word, 32u, 1u)),
+        extend7(bits(word, 31u, 7u)),
+        extend6(bits(word, 24u, 6u))
+    );
+    colors.vertical = ivec3(
+        extend6(bits(word, 18u, 6u)),
+        extend7(bits(word, 12u, 7u)),
+        extend6(bits(word, 5u, 6u))
+    );
+    return colors;
+}
+
+Colors color_block(uvec2 word) {
+    ivec3 first;
+    ivec3 second;
+    if (bits(word, 33u, 1u) == 1u) {
+        uvec3 base = uvec3(bits(word, 63u, 5u), bits(word, 55u, 5u), bits(word, 47u, 5u));
+        ivec3 sum = ivec3(base) + ivec3(
+            signed3(bits(word, 58u, 3u)),
+            signed3(bits(word, 50u, 3u)),
+            signed3(bits(word, 42u, 3u))
+        );
+        if (sum.x < 0 || sum.x > 31) {
+            return t_mode(word);
+        }
+        if (sum.y < 0 || sum.y > 31) {
+            return h_mode(word);
+        }
+        if (sum.z < 0 || sum.z > 31) {
+            return planar_mode(word);
+        }
+        first = ivec3(extend5(base.x), extend5(base.y), extend5(base.z));
+        second = ivec3(extend5(uint(sum.x)), extend5(uint(sum.y)), extend5(uint(sum.z)));
+    } else {
+        first = ivec3(
+            extend4(bits(word, 63u, 4u)),
+            extend4(bits(word, 55u, 4u)),
+            extend4(bits(word, 47u, 4u))
+        );
+        second = ivec3(
+            extend4(bits(word, 59u, 4u)),
+            extend4(bits(word, 51u, 4u)),
+            extend4(bits(word, 43u, 4u))
+        );
+    }
+    Colors colors;
+    colors.mode = MODE_PALETTE;
+    colors.top_bottom = bits(word, 32u, 1u) == 1u;
+    modifier_palette(colors, 0u, first, bits(word, 39u, 3u));
+    modifier_palette(colors, 1u, second, bits(word, 36u, 3u));
+    return colors;
+}
+
+ivec3 texel_color(Colors colors, uvec2 word, uint x, uint y) {
+    if (colors.mode == MODE_PLANAR) {
+        ivec3 sum = int(x) * (colors.horizontal - colors.origin)
+            + int(y) * (colors.vertical - colors.origin)
+            + 4 * colors.origin
+            + ivec3(2);
+        return clamp(sum >> 2, ivec3(0), ivec3(255));
+    }
+    uint half_index = colors.top_bottom ? y / 2u : x / 2u;
+    return colors.palettes[half_index * 4u + pixel_index(word, x, y)];
+}
+
+uint alpha(uvec2 word, uint x, uint y) {
+    int base = int(bits(word, 63u, 8u));
+    int multiplier = int(bits(word, 55u, 4u));
+    uint table = bits(word, 51u, 4u);
+    uint index = shifted(word, 45u - 3u * (x * 4u + y)) & 7u;
+    return uint(clamp(base + EAC_MODIFIERS[table * 8u + index] * multiplier, 0, 255));
+}
+
+void main() {
+    uint bx = gl_GlobalInvocationID.x;
+    uint by = gl_GlobalInvocationID.y;
+    uint layer = gl_GlobalInvocationID.z;
+    if (bx * 4u >= region.width || by * 4u >= region.height) {
+        return;
+    }
+    uint at = region.src_offset + layer * region.src_layer_stride
+        + (by * region.blocks_per_row + bx) * region.block_words;
+    bool has_alpha = region.block_words == 4u;
+    uvec2 alpha_word = has_alpha ? block_word(at) : uvec2(0u);
+    uvec2 color_word = block_word(has_alpha ? at + 2u : at);
+    Colors colors = color_block(color_word);
+    uint layer_base = region.dst_offset + layer * region.dst_layer_stride;
+    for (uint py = 0u; py < 4u; py++) {
+        uint y = by * 4u + py;
+        if (y >= region.height) {
+            break;
+        }
+        for (uint px = 0u; px < 4u; px++) {
+            uint x = bx * 4u + px;
+            if (x >= region.width) {
+                break;
+            }
+            ivec3 color = texel_color(colors, color_word, px, py);
+            uint a = has_alpha ? alpha(alpha_word, px, py) : 255u;
+            texels[layer_base + y * region.width + x] =
+                uint(color.r) | (uint(color.g) << 8) | (uint(color.b) << 16) | (a << 24);
+        }
+    }
+}
