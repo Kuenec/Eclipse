@@ -4,8 +4,8 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt as _;
 
-use ring::digest::{digest, Algorithm, Context, Digest, SHA256, SHA512};
-use ring::signature::{
+use aws_lc_rs::digest::{digest, Algorithm, Context, Digest, SHA256, SHA512};
+use aws_lc_rs::signature::{
     RsaParameters, UnparsedPublicKey, RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY,
     RSA_PKCS1_1024_8192_SHA512_FOR_LEGACY_USE_ONLY,
 };
@@ -886,7 +886,8 @@ mod tests {
         let history =
             verify_roblox_signing_history(&open(&apks[0])).expect("official APK verifies");
         let certificate = &history.certificates()[0];
-        let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, certificate);
+        let digest =
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, certificate);
         let hex: String = digest
             .as_ref()
             .iter()

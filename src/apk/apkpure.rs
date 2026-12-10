@@ -4,7 +4,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, SHA1_OUTPUT_LEN};
+use aws_lc_rs::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, SHA1_OUTPUT_LEN};
 use ureq::http::header::USER_AGENT;
 use ureq::http::{Request, Response, Uri};
 
@@ -1251,7 +1251,7 @@ mod tests {
     }
 
     fn offer_of(bytes: &[u8]) -> Offer {
-        let digest = ring::digest::digest(&SHA1_FOR_LEGACY_USE_ONLY, bytes);
+        let digest = aws_lc_rs::digest::digest(&SHA1_FOR_LEGACY_USE_ONLY, bytes);
         Offer {
             size: bytes.len() as u64,
             sha1: digest.as_ref().try_into().unwrap(),
@@ -1447,7 +1447,7 @@ mod tests {
 
     fn local_offer(set: &ApkSet, packaging: Packaging, download: &Path) -> Offer {
         let bytes = fs::read(download).unwrap();
-        let digest = ring::digest::digest(&SHA1_FOR_LEGACY_USE_ONLY, &bytes);
+        let digest = aws_lc_rs::digest::digest(&SHA1_FOR_LEGACY_USE_ONLY, &bytes);
         Offer {
             release: Release {
                 version_name: set.version_name().unwrap().to_owned(),

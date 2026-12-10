@@ -12,11 +12,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use aws_lc_rs::digest::{digest, SHA256};
 use eclipse::graphics::activation::Token;
 use eclipse::graphics::launch_window::{WindowCommand, WindowControl, WindowGone};
 use eclipse::links::LaunchTarget;
 use eclipse::session::Experience;
-use ring::digest::{digest, SHA256};
 use rustix::process::Uid;
 use serde::{Deserialize, Serialize};
 
