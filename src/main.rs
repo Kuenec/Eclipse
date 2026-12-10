@@ -937,6 +937,9 @@ fn run_client(launch: LaunchCommand, supervision: Option<Supervision>) -> ExitCo
     }
     eclipse::diagnostics::init(eclipse::diagnostics::LogSink::Supervisor(records));
     tracing::debug!(version = eclipse::VERSION, "eclipse client starting");
+    if let Err(error) = eclipse::runtime::map_large_allocations_separately() {
+        tracing::warn!("{error}");
+    }
     eclipse::audio::hotplug::follow_chosen_devices(eclipse::loader::reopen_audio_streams);
     let loaded = eclipse_config::load();
     eclipse::gpu::configure(loaded.config.vulkan_device);

@@ -151,6 +151,17 @@ fn art_feature_string<const N: usize>(features: [(&str, bool); N]) -> String {
     out
 }
 
+const SEPARATELY_MAPPED_ALLOCATION_BYTES: libc::c_int = 1024 * 1024;
+
+pub fn map_large_allocations_separately() -> Result<(), RuntimeError> {
+    match unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, SEPARATELY_MAPPED_ALLOCATION_BYTES) } {
+        1 => Ok(()),
+        _ => Err(RuntimeError::MallocMmapThreshold(
+            SEPARATELY_MAPPED_ALLOCATION_BYTES,
+        )),
+    }
+}
+
 #[must_use]
 pub fn instruction_set_features() -> String {
     HostCpu::detect().art_feature_string()
@@ -1080,11 +1091,19 @@ pub enum RuntimeError {
     CreateVm(jni_sys::jint),
 
     NullEnv,
+
+    MallocMmapThreshold(libc::c_int),
 }
 
 impl fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::MallocMmapThreshold(bytes) => write!(
+                f,
+                "glibc refused to give allocations of {} KiB and more their own mappings, so \
+                 large blocks Roblox frees stay in its memory",
+                bytes / 1024
+            ),
             Self::CpuLacksFeature(feature) => write!(
                 f,
                 "this CPU lacks {feature}; the Android x86-64 Roblox client and Eclipse's ART \
