@@ -9162,6 +9162,9 @@ pub(crate) mod roleless_wayland_surface;
 pub(crate) mod headless_vulkan {
     use ash::{khr, vk};
     use std::cell::RefCell;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    static ONE_DEVICE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
     pub(crate) struct HeadlessGpu {
         pub(crate) entry: ash::Entry,
@@ -9175,10 +9178,14 @@ pub(crate) mod headless_vulkan {
         images: RefCell<Vec<(vk::Image, vk::DeviceMemory)>>,
         buffers: RefCell<Vec<(vk::Buffer, vk::DeviceMemory)>>,
         semaphores: RefCell<Vec<vk::Semaphore>>,
+        _exclusive: MutexGuard<'static, ()>,
     }
 
     impl HeadlessGpu {
         pub(crate) fn new() -> Result<Self, String> {
+            let exclusive = ONE_DEVICE_AT_A_TIME
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let entry =
                 unsafe { ash::Entry::load() }.map_err(|e| format!("no Vulkan loader: {e}"))?;
             let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_0);
@@ -9224,6 +9231,7 @@ pub(crate) mod headless_vulkan {
                 images: RefCell::new(Vec::new()),
                 buffers: RefCell::new(Vec::new()),
                 semaphores: RefCell::new(Vec::new()),
+                _exclusive: exclusive,
             })
         }
 
