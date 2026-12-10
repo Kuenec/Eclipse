@@ -1,4 +1,6 @@
 use super::etc2::{self, Etc2Format};
+
+mod gpu;
 use ash::vk;
 use ash::vk::Handle;
 use std::collections::HashMap;
@@ -29,9 +31,20 @@ static HOST_MAP_MEMORY: AtomicU64 = AtomicU64::new(0);
 static HOST_UNMAP_MEMORY: AtomicU64 = AtomicU64::new(0);
 static HOST_FREE_MEMORY: AtomicU64 = AtomicU64::new(0);
 static HOST_CMD_COPY_BUFFER_TO_IMAGE: AtomicU64 = AtomicU64::new(0);
+static HOST_CREATE_COMMAND_POOL: AtomicU64 = AtomicU64::new(0);
+static HOST_DESTROY_COMMAND_POOL: AtomicU64 = AtomicU64::new(0);
+static HOST_RESET_COMMAND_POOL: AtomicU64 = AtomicU64::new(0);
+static HOST_ALLOCATE_COMMAND_BUFFERS: AtomicU64 = AtomicU64::new(0);
+static HOST_FREE_COMMAND_BUFFERS: AtomicU64 = AtomicU64::new(0);
+static HOST_BEGIN_COMMAND_BUFFER: AtomicU64 = AtomicU64::new(0);
+static HOST_END_COMMAND_BUFFER: AtomicU64 = AtomicU64::new(0);
+static HOST_RESET_COMMAND_BUFFER: AtomicU64 = AtomicU64::new(0);
+static HOST_QUEUE_SUBMIT: AtomicU64 = AtomicU64::new(0);
+static HOST_QUEUE_SUBMIT2: AtomicU64 = AtomicU64::new(0);
+static HOST_QUEUE_SUBMIT2_KHR: AtomicU64 = AtomicU64::new(0);
 
 const SLAB_BYTES: u64 = 16 * 1024 * 1024;
-const PREPARED_SLABS: usize = 4;
+const PREPARED_TEXEL_SLABS: usize = 4;
 const IDLE_SLAB_KEEP_BYTES: u64 = 256 * 1024 * 1024;
 const REGION_ALIGN_BYTES: u64 = 64;
 const MAX_DECODE_THREADS: usize = 4;
@@ -97,13 +110,16 @@ fn slab_with_room(spaces: impl Iterator<Item = SlabSpace>, len: u64) -> Option<u
     smallest_idle.map(|(index, _)| index)
 }
 
-fn surplus_idle_slab(spaces: impl Iterator<Item = SlabSpace> + Clone) -> Option<usize> {
+fn surplus_idle_slab(
+    spaces: impl Iterator<Item = SlabSpace> + Clone,
+    keep_idle_bytes: u64,
+) -> Option<usize> {
     let idle = spaces
         .clone()
         .enumerate()
         .filter(|(_, space)| space.is_idle());
     let idle_bytes: u64 = idle.clone().map(|(_, space)| space.capacity).sum();
-    if idle_bytes <= IDLE_SLAB_KEEP_BYTES {
+    if idle_bytes <= keep_idle_bytes {
         return None;
     }
     idle.max_by_key(|(_, space)| space.capacity)
@@ -113,14 +129,107 @@ fn surplus_idle_slab(spaces: impl Iterator<Item = SlabSpace> + Clone) -> Option<
 struct Slab {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
-    mapped: usize,
+    mapped: Option<usize>,
     space: SlabSpace,
 }
 
+#[derive(Clone, Copy, Debug)]
 struct Staged {
     slab: vk::Buffer,
     offset: u64,
-    mapped: usize,
+    mapped: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placement {
+    Mapped,
+    Device,
+}
+
+struct SlabPool {
+    slabs: Vec<Slab>,
+    placement: Placement,
+    usage: vk::BufferUsageFlags,
+    keep_idle_bytes: u64,
+    added: u64,
+}
+
+impl SlabPool {
+    fn new(placement: Placement, usage: vk::BufferUsageFlags, keep_idle_bytes: u64) -> Self {
+        Self {
+            slabs: Vec::new(),
+            placement,
+            usage,
+            keep_idle_bytes,
+            added: 0,
+        }
+    }
+
+    unsafe fn prepare(
+        &mut self,
+        device: &ash::Device,
+        memory: &vk::PhysicalDeviceMemoryProperties,
+        slabs: usize,
+    ) {
+        for _ in 0..slabs {
+            match unsafe { allocate_slab(device, memory, SLAB_BYTES, self.placement, self.usage) } {
+                Some(slab) => self.slabs.push(slab),
+                None => break,
+            }
+        }
+    }
+
+    unsafe fn stage(
+        &mut self,
+        device: &ash::Device,
+        memory: &vk::PhysicalDeviceMemoryProperties,
+        len: u64,
+    ) -> Option<Staged> {
+        let index = match slab_with_room(self.slabs.iter().map(|slab| slab.space), len) {
+            Some(index) => index,
+            None => {
+                let capacity = len.next_power_of_two().max(SLAB_BYTES);
+                let slab =
+                    unsafe { allocate_slab(device, memory, capacity, self.placement, self.usage)? };
+                self.slabs.push(slab);
+                self.added += 1;
+                self.slabs.len() - 1
+            }
+        };
+        let slab = &mut self.slabs[index];
+        let offset = slab.space.reserve(len)?;
+        Some(Staged {
+            slab: slab.buffer,
+            offset,
+            mapped: slab.mapped.map(|base| base + offset as usize),
+        })
+    }
+
+    unsafe fn release(&mut self, device: &ash::Device, buffer: vk::Buffer) -> Vec<vk::Buffer> {
+        if let Some(slab) = self.slabs.iter_mut().find(|slab| slab.buffer == buffer) {
+            slab.space.release();
+        }
+        let mut freed = Vec::new();
+        while let Some(surplus) = surplus_idle_slab(
+            self.slabs.iter().map(|slab| slab.space),
+            self.keep_idle_bytes,
+        ) {
+            let slab = self.slabs.swap_remove(surplus);
+            unsafe { free_slab(device, &slab) };
+            freed.push(slab.buffer);
+        }
+        freed
+    }
+
+    fn capacity(&self) -> u64 {
+        self.slabs.iter().map(|slab| slab.space.capacity).sum()
+    }
+
+    unsafe fn destroy(&mut self, device: &ash::Device) {
+        for slab in self.slabs.drain(..) {
+            unsafe { free_slab(device, &slab) };
+        }
+    }
 }
 
 #[derive(Default)]
@@ -129,7 +238,7 @@ struct UploadTotals {
     texel_bytes: u64,
     time: Duration,
     longest: Duration,
-    slabs_added: u64,
+    gpu_regions: u64,
 }
 
 impl UploadTotals {
@@ -141,56 +250,136 @@ impl UploadTotals {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CommandBufferOrigin {
+    pool: u64,
+    primary: bool,
+}
+
 #[derive(Default)]
 struct Tracking {
     images: HashMap<u64, Etc2Format>,
     buffer_memory: HashMap<u64, (u64, u64)>,
     mappings: HashMap<u64, (usize, u64)>,
-    decoded: HashMap<u64, Vec<vk::Buffer>>,
+    decoded: HashMap<u64, Vec<Release>>,
+    command_pools: HashMap<u64, u32>,
+    command_buffers: HashMap<u64, CommandBufferOrigin>,
+}
+
+impl Tracking {
+    fn recording(&self, command_buffer: vk::CommandBuffer) -> Option<gpu::Recording> {
+        let origin = self.command_buffers.get(&command_buffer.as_raw())?;
+        if !origin.primary {
+            return None;
+        }
+        Some(gpu::Recording {
+            command_buffer,
+            family: *self.command_pools.get(&origin.pool)?,
+        })
+    }
+
+    fn pool_command_buffers(&self, pool: vk::CommandPool) -> Vec<vk::CommandBuffer> {
+        let pool = pool.as_raw();
+        self.command_buffers
+            .iter()
+            .filter(|(_, origin)| origin.pool == pool)
+            .map(|(&command_buffer, _)| vk::CommandBuffer::from_raw(command_buffer))
+            .collect()
+    }
+
+    fn forget_pool(&mut self, pool: vk::CommandPool) -> Vec<vk::CommandBuffer> {
+        let command_buffers = self.pool_command_buffers(pool);
+        for command_buffer in &command_buffers {
+            self.command_buffers.remove(&command_buffer.as_raw());
+        }
+        self.command_pools.remove(&pool.as_raw());
+        command_buffers
+    }
+}
+
+enum Release {
+    Texels(vk::Buffer),
+    Decode(gpu::DecodeRelease),
+}
+
+struct StagedCopy {
+    buffer: vk::Buffer,
+    offset: u64,
+    release: Release,
 }
 
 struct Host {
     device: ash::Device,
     memory: vk::PhysicalDeviceMemoryProperties,
-    slabs: Vec<Slab>,
+    texels: SlabPool,
+    gpu: Option<gpu::GpuDecoder>,
     uploads: UploadTotals,
 }
 
 impl Host {
-    unsafe fn add_slab(&mut self, capacity: u64) -> Option<usize> {
-        let slab = unsafe { allocate_slab(&self.device, &self.memory, capacity)? };
-        self.slabs.push(slab);
-        Some(self.slabs.len() - 1)
-    }
-
-    unsafe fn stage(&mut self, len: u64) -> Option<Staged> {
-        let index = match slab_with_room(self.slabs.iter().map(|slab| slab.space), len) {
-            Some(index) => index,
-            None => {
-                let index = unsafe { self.add_slab(len.next_power_of_two().max(SLAB_BYTES))? };
-                self.uploads.slabs_added += 1;
-                index
+    unsafe fn stage(
+        &mut self,
+        format: Etc2Format,
+        region: &vk::BufferImageCopy,
+        source: &[u8],
+        recording: Option<gpu::Recording>,
+    ) -> Option<StagedCopy> {
+        if let (Some(decoder), Some(recording)) = (self.gpu.as_mut(), recording) {
+            let staged = unsafe {
+                decoder.stage(
+                    &self.device,
+                    &self.memory,
+                    format,
+                    region,
+                    source,
+                    recording,
+                )
+            };
+            if let Some(staged) = staged {
+                self.uploads.gpu_regions += 1;
+                return Some(StagedCopy {
+                    buffer: staged.buffer,
+                    offset: staged.offset,
+                    release: Release::Decode(staged.release),
+                });
             }
+        }
+        let len = decoded_bytes(format, region);
+        let staged = unsafe { self.texels.stage(&self.device, &self.memory, len as u64)? };
+        let Some(mapped) = staged.mapped else {
+            unsafe { self.texels.release(&self.device, staged.slab) };
+            return None;
         };
-        let slab = &mut self.slabs[index];
-        let offset = slab.space.reserve(len)?;
-        Some(Staged {
-            slab: slab.buffer,
-            offset,
-            mapped: slab.mapped + offset as usize,
+        let staging = unsafe { std::slice::from_raw_parts_mut(mapped as *mut u8, len) };
+        decode_region(format, source, region, staging);
+        Some(StagedCopy {
+            buffer: staged.slab,
+            offset: staged.offset,
+            release: Release::Texels(staged.slab),
         })
     }
 
-    unsafe fn release(&mut self, regions: Vec<vk::Buffer>) {
-        for buffer in regions {
-            if let Some(slab) = self.slabs.iter_mut().find(|slab| slab.buffer == buffer) {
-                slab.space.release();
+    unsafe fn release(&mut self, releases: Vec<Release>) {
+        for release in releases {
+            match release {
+                Release::Texels(buffer) => {
+                    unsafe { self.texels.release(&self.device, buffer) };
+                }
+                Release::Decode(release) => {
+                    if let Some(decoder) = self.gpu.as_mut() {
+                        unsafe { decoder.release(&self.device, release) };
+                    }
+                }
             }
         }
-        while let Some(surplus) = surplus_idle_slab(self.slabs.iter().map(|slab| slab.space)) {
-            let slab = self.slabs.swap_remove(surplus);
-            unsafe { free_slab(&self.device, &slab) };
-        }
+    }
+
+    fn staging_bytes(&self) -> u64 {
+        self.texels.capacity() + self.gpu.as_ref().map_or(0, gpu::GpuDecoder::host_bytes)
+    }
+
+    fn slabs_added(&self) -> u64 {
+        self.texels.added + self.gpu.as_ref().map_or(0, gpu::GpuDecoder::slabs_added)
     }
 }
 
@@ -200,6 +389,25 @@ static HOST: Mutex<Option<Host>> = Mutex::new(None);
 fn with_tracking<R>(f: impl FnOnce(&mut Tracking) -> R) -> Option<R> {
     let mut guard = TRACKING.lock().ok()?;
     Some(f(guard.get_or_insert_with(Tracking::default)))
+}
+
+fn with_decoder(f: impl FnOnce(&mut gpu::GpuDecoder, &ash::Device)) {
+    let Ok(mut host) = HOST.lock() else { return };
+    if let Some(Host {
+        gpu: Some(decoder),
+        device,
+        ..
+    }) = host.as_mut()
+    {
+        f(decoder, device);
+    }
+}
+
+fn forget_recordings(command_buffers: &[vk::CommandBuffer]) {
+    if command_buffers.is_empty() || !gpu::any_unsubmitted() {
+        return;
+    }
+    with_decoder(|decoder, device| unsafe { decoder.forget(device, command_buffers) });
 }
 
 fn store(slot: &AtomicU64, host: vk::PFN_vkVoidFunction) -> bool {
@@ -280,6 +488,50 @@ pub(crate) fn intercept(
             &HOST_CMD_COPY_BUFFER_TO_IMAGE,
             shim!(vk::PFN_vkCmdCopyBufferToImage, cmd_copy_buffer_to_image),
         ),
+        b"vkCreateCommandPool" => (
+            &HOST_CREATE_COMMAND_POOL,
+            shim!(vk::PFN_vkCreateCommandPool, create_command_pool),
+        ),
+        b"vkDestroyCommandPool" => (
+            &HOST_DESTROY_COMMAND_POOL,
+            shim!(vk::PFN_vkDestroyCommandPool, destroy_command_pool),
+        ),
+        b"vkResetCommandPool" => (
+            &HOST_RESET_COMMAND_POOL,
+            shim!(vk::PFN_vkResetCommandPool, reset_command_pool),
+        ),
+        b"vkAllocateCommandBuffers" => (
+            &HOST_ALLOCATE_COMMAND_BUFFERS,
+            shim!(vk::PFN_vkAllocateCommandBuffers, allocate_command_buffers),
+        ),
+        b"vkFreeCommandBuffers" => (
+            &HOST_FREE_COMMAND_BUFFERS,
+            shim!(vk::PFN_vkFreeCommandBuffers, free_command_buffers),
+        ),
+        b"vkBeginCommandBuffer" => (
+            &HOST_BEGIN_COMMAND_BUFFER,
+            shim!(vk::PFN_vkBeginCommandBuffer, begin_command_buffer),
+        ),
+        b"vkEndCommandBuffer" => (
+            &HOST_END_COMMAND_BUFFER,
+            shim!(vk::PFN_vkEndCommandBuffer, end_command_buffer),
+        ),
+        b"vkResetCommandBuffer" => (
+            &HOST_RESET_COMMAND_BUFFER,
+            shim!(vk::PFN_vkResetCommandBuffer, reset_command_buffer),
+        ),
+        b"vkQueueSubmit" => (
+            &HOST_QUEUE_SUBMIT,
+            shim!(vk::PFN_vkQueueSubmit, queue_submit),
+        ),
+        b"vkQueueSubmit2" => (
+            &HOST_QUEUE_SUBMIT2,
+            shim!(vk::PFN_vkQueueSubmit2, queue_submit2),
+        ),
+        b"vkQueueSubmit2KHR" => (
+            &HOST_QUEUE_SUBMIT2_KHR,
+            shim!(vk::PFN_vkQueueSubmit2, queue_submit2_khr),
+        ),
         _ => return None,
     };
     if store(slot, host()) {
@@ -338,18 +590,37 @@ pub(crate) fn device_created(
     }
     let instance = unsafe { ash::Instance::load(entry.static_fn(), instance) };
     let memory = unsafe { instance.get_physical_device_memory_properties(physical_device) };
+    let families = unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
     let device = unsafe { ash::Device::load(instance.fp_v1_0(), device) };
-    let mut host = Host {
+    let gpu = match unsafe { gpu::GpuDecoder::new(&device, &memory, &families) } {
+        Ok(decoder) => {
+            tracing::info!("vk-etc2: ETC2 textures are decoded on the GPU");
+            Some(decoder)
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "vk-etc2: the GPU decoder could not be built, so ETC2 textures are decoded on \
+                 the CPU"
+            );
+            None
+        }
+    };
+    let mut texels = SlabPool::new(
+        Placement::Mapped,
+        vk::BufferUsageFlags::TRANSFER_SRC,
+        IDLE_SLAB_KEEP_BYTES,
+    );
+    if gpu.is_none() {
+        unsafe { texels.prepare(&device, &memory, PREPARED_TEXEL_SLABS) };
+    }
+    let host = Host {
         device,
         memory,
-        slabs: Vec::new(),
+        texels,
+        gpu,
         uploads: UploadTotals::default(),
     };
-    for _ in 0..PREPARED_SLABS {
-        if unsafe { host.add_slab(SLAB_BYTES) }.is_none() {
-            break;
-        }
-    }
     if let Ok(mut slot) = HOST.lock() {
         *slot = Some(host);
     }
@@ -358,23 +629,25 @@ pub(crate) fn device_created(
 pub(crate) fn device_destroyed() {
     with_tracking(std::mem::take);
     let Ok(mut host) = HOST.lock() else { return };
-    let Some(host) = host.take() else { return };
+    let Some(mut host) = host.take() else { return };
     let uploads = &host.uploads;
     if uploads.calls > 0 {
-        let staging_bytes: u64 = host.slabs.iter().map(|slab| slab.space.capacity).sum();
         tracing::info!(
             uploads = uploads.calls,
             decoded_mib = uploads.texel_bytes / BYTES_PER_MIB,
             total_ms = uploads.time.as_millis() as u64,
             longest_us = uploads.longest.as_micros() as u64,
-            staging_mib = staging_bytes / BYTES_PER_MIB,
-            slabs_added = uploads.slabs_added,
+            staging_mib = host.staging_bytes() / BYTES_PER_MIB,
+            slabs_added = host.slabs_added(),
+            gpu_regions = uploads.gpu_regions,
+            device_mib = host.gpu.as_ref().map_or(0, gpu::GpuDecoder::device_bytes) / BYTES_PER_MIB,
             "vk-etc2: ETC2 uploads on the Vulkan device Roblox destroyed"
         );
     }
-    for slab in &host.slabs {
-        unsafe { free_slab(&host.device, slab) };
+    if let Some(mut decoder) = host.gpu.take() {
+        unsafe { decoder.destroy(&host.device) };
     }
+    unsafe { host.texels.destroy(&host.device) };
 }
 
 unsafe fn free_slab(device: &ash::Device, slab: &Slab) {
@@ -413,7 +686,7 @@ unsafe extern "system" fn get_physical_device_features(
             features.texture_compression_etc2 = vk::TRUE;
             static LOGGED: AtomicBool = AtomicBool::new(false);
             if !LOGGED.swap(true, Ordering::Relaxed) {
-                tracing::info!("vk-etc2: advertising textureCompressionETC2 (decoded on the CPU)");
+                tracing::info!("vk-etc2: advertising textureCompressionETC2 (decoded by Eclipse)");
             }
         }
     }
@@ -555,13 +828,240 @@ unsafe extern "system" fn destroy_buffer(
         t.decoded.remove(&buffer.as_raw())
     })
     .flatten();
-    if let Some(regions) = decoded {
+    if let Some(releases) = decoded {
         if let Ok(mut host) = HOST.lock() {
             if let Some(host) = host.as_mut() {
-                unsafe { host.release(regions) };
+                unsafe { host.release(releases) };
             }
         }
     }
+}
+
+unsafe extern "system" fn create_command_pool(
+    device: vk::Device,
+    p_create_info: *const vk::CommandPoolCreateInfo<'_>,
+    p_allocator: *const vk::AllocationCallbacks<'_>,
+    p_pool: *mut vk::CommandPool,
+) -> vk::Result {
+    let Some(host) = load::<vk::PFN_vkCreateCommandPool>(&HOST_CREATE_COMMAND_POOL) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let r = unsafe { host(device, p_create_info, p_allocator, p_pool) };
+    if r == vk::Result::SUCCESS {
+        if let (Some(info), Some(pool)) = unsafe { (p_create_info.as_ref(), p_pool.as_ref()) } {
+            with_tracking(|t| {
+                t.command_pools
+                    .insert(pool.as_raw(), info.queue_family_index)
+            });
+        }
+    }
+    r
+}
+
+unsafe extern "system" fn destroy_command_pool(
+    device: vk::Device,
+    pool: vk::CommandPool,
+    p_allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    let freed = with_tracking(|t| t.forget_pool(pool)).unwrap_or_default();
+    forget_recordings(&freed);
+    if let Some(host) = load::<vk::PFN_vkDestroyCommandPool>(&HOST_DESTROY_COMMAND_POOL) {
+        unsafe { host(device, pool, p_allocator) };
+    }
+}
+
+unsafe extern "system" fn reset_command_pool(
+    device: vk::Device,
+    pool: vk::CommandPool,
+    flags: vk::CommandPoolResetFlags,
+) -> vk::Result {
+    let Some(host) = load::<vk::PFN_vkResetCommandPool>(&HOST_RESET_COMMAND_POOL) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    if gpu::any_unsubmitted() {
+        let reset = with_tracking(|t| t.pool_command_buffers(pool)).unwrap_or_default();
+        forget_recordings(&reset);
+    }
+    unsafe { host(device, pool, flags) }
+}
+
+unsafe extern "system" fn allocate_command_buffers(
+    device: vk::Device,
+    p_allocate_info: *const vk::CommandBufferAllocateInfo<'_>,
+    p_command_buffers: *mut vk::CommandBuffer,
+) -> vk::Result {
+    let Some(host) = load::<vk::PFN_vkAllocateCommandBuffers>(&HOST_ALLOCATE_COMMAND_BUFFERS)
+    else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let r = unsafe { host(device, p_allocate_info, p_command_buffers) };
+    if r == vk::Result::SUCCESS {
+        if let Some(info) = unsafe { p_allocate_info.as_ref() } {
+            let allocated = unsafe {
+                std::slice::from_raw_parts(p_command_buffers, info.command_buffer_count as usize)
+            };
+            let origin = CommandBufferOrigin {
+                pool: info.command_pool.as_raw(),
+                primary: info.level == vk::CommandBufferLevel::PRIMARY,
+            };
+            with_tracking(|t| {
+                for command_buffer in allocated {
+                    t.command_buffers.insert(command_buffer.as_raw(), origin);
+                }
+            });
+        }
+    }
+    r
+}
+
+unsafe extern "system" fn free_command_buffers(
+    device: vk::Device,
+    pool: vk::CommandPool,
+    count: u32,
+    p_command_buffers: *const vk::CommandBuffer,
+) {
+    let freed = if count == 0 || p_command_buffers.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(p_command_buffers, count as usize) }
+    };
+    with_tracking(|t| {
+        for command_buffer in freed {
+            t.command_buffers.remove(&command_buffer.as_raw());
+        }
+    });
+    forget_recordings(freed);
+    if let Some(host) = load::<vk::PFN_vkFreeCommandBuffers>(&HOST_FREE_COMMAND_BUFFERS) {
+        unsafe { host(device, pool, count, p_command_buffers) };
+    }
+}
+
+unsafe extern "system" fn begin_command_buffer(
+    command_buffer: vk::CommandBuffer,
+    p_begin_info: *const vk::CommandBufferBeginInfo<'_>,
+) -> vk::Result {
+    let Some(host) = load::<vk::PFN_vkBeginCommandBuffer>(&HOST_BEGIN_COMMAND_BUFFER) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    forget_recordings(&[command_buffer]);
+    unsafe { host(command_buffer, p_begin_info) }
+}
+
+unsafe extern "system" fn reset_command_buffer(
+    command_buffer: vk::CommandBuffer,
+    flags: vk::CommandBufferResetFlags,
+) -> vk::Result {
+    let Some(host) = load::<vk::PFN_vkResetCommandBuffer>(&HOST_RESET_COMMAND_BUFFER) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    forget_recordings(&[command_buffer]);
+    unsafe { host(command_buffer, flags) }
+}
+
+unsafe extern "system" fn end_command_buffer(command_buffer: vk::CommandBuffer) -> vk::Result {
+    let Some(host) = load::<vk::PFN_vkEndCommandBuffer>(&HOST_END_COMMAND_BUFFER) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    if gpu::any_unsubmitted() {
+        with_decoder(|decoder, device| unsafe { decoder.end(device, command_buffer) });
+    }
+    unsafe { host(command_buffer) }
+}
+
+fn submit_decodes_before(queue: vk::Queue, command_buffers: &[vk::CommandBuffer]) {
+    static FAILED: AtomicBool = AtomicBool::new(false);
+    with_decoder(|decoder, device| {
+        if let Err(error) = unsafe { decoder.submit_before(device, queue, command_buffers) } {
+            if !FAILED.swap(true, Ordering::Relaxed) {
+                tracing::error!(
+                    %error,
+                    "vk-etc2: submitting ETC2 decodes failed; those textures stay blank"
+                );
+            }
+        }
+    });
+}
+
+unsafe extern "system" fn queue_submit(
+    queue: vk::Queue,
+    submit_count: u32,
+    p_submits: *const vk::SubmitInfo<'_>,
+    fence: vk::Fence,
+) -> vk::Result {
+    let Some(host) = load::<vk::PFN_vkQueueSubmit>(&HOST_QUEUE_SUBMIT) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    if gpu::any_unsubmitted() && submit_count > 0 && !p_submits.is_null() {
+        let submits = unsafe { std::slice::from_raw_parts(p_submits, submit_count as usize) };
+        let command_buffers: Vec<vk::CommandBuffer> = submits
+            .iter()
+            .filter(|submit| submit.command_buffer_count > 0)
+            .flat_map(|submit| unsafe {
+                std::slice::from_raw_parts(
+                    submit.p_command_buffers,
+                    submit.command_buffer_count as usize,
+                )
+            })
+            .copied()
+            .collect();
+        submit_decodes_before(queue, &command_buffers);
+    }
+    unsafe { host(queue, submit_count, p_submits, fence) }
+}
+
+unsafe fn submit2_command_buffers(
+    submit_count: u32,
+    p_submits: *const vk::SubmitInfo2<'_>,
+) -> Vec<vk::CommandBuffer> {
+    if submit_count == 0 || p_submits.is_null() {
+        return Vec::new();
+    }
+    let submits = unsafe { std::slice::from_raw_parts(p_submits, submit_count as usize) };
+    submits
+        .iter()
+        .filter(|submit| submit.command_buffer_info_count > 0)
+        .flat_map(|submit| unsafe {
+            std::slice::from_raw_parts(
+                submit.p_command_buffer_infos,
+                submit.command_buffer_info_count as usize,
+            )
+        })
+        .map(|info| info.command_buffer)
+        .collect()
+}
+
+unsafe extern "system" fn queue_submit2(
+    queue: vk::Queue,
+    submit_count: u32,
+    p_submits: *const vk::SubmitInfo2<'_>,
+    fence: vk::Fence,
+) -> vk::Result {
+    let Some(host) = load::<vk::PFN_vkQueueSubmit2>(&HOST_QUEUE_SUBMIT2) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    if gpu::any_unsubmitted() {
+        submit_decodes_before(queue, &unsafe {
+            submit2_command_buffers(submit_count, p_submits)
+        });
+    }
+    unsafe { host(queue, submit_count, p_submits, fence) }
+}
+
+unsafe extern "system" fn queue_submit2_khr(
+    queue: vk::Queue,
+    submit_count: u32,
+    p_submits: *const vk::SubmitInfo2<'_>,
+    fence: vk::Fence,
+) -> vk::Result {
+    let Some(host) = load::<vk::PFN_vkQueueSubmit2>(&HOST_QUEUE_SUBMIT2_KHR) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    if gpu::any_unsubmitted() {
+        submit_decodes_before(queue, &unsafe {
+            submit2_command_buffers(submit_count, p_submits)
+        });
+    }
+    unsafe { host(queue, submit_count, p_submits, fence) }
 }
 
 unsafe extern "system" fn map_memory(
@@ -746,24 +1246,53 @@ unsafe fn source_bytes<'a>(
     Some(unsafe { std::slice::from_raw_parts((base + at as usize) as *const u8, len) })
 }
 
+fn slab_memory_type(
+    memory: &vk::PhysicalDeviceMemoryProperties,
+    type_bits: u32,
+    placement: Placement,
+) -> Option<u32> {
+    let allowed = |i: &u32| type_bits & (1 << i) != 0;
+    let flags = |i: u32| memory.memory_types[i as usize].property_flags;
+    match placement {
+        Placement::Mapped => {
+            let coherent =
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            (0..memory.memory_type_count)
+                .filter(allowed)
+                .find(|&i| flags(i).contains(coherent))
+        }
+        Placement::Device => {
+            let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+            (0..memory.memory_type_count)
+                .filter(allowed)
+                .find(|&i| {
+                    flags(i).contains(local)
+                        && !flags(i).contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+                })
+                .or_else(|| {
+                    (0..memory.memory_type_count)
+                        .filter(allowed)
+                        .find(|&i| flags(i).contains(local))
+                })
+        }
+    }
+}
+
 unsafe fn allocate_slab(
     device: &ash::Device,
     memory: &vk::PhysicalDeviceMemoryProperties,
     capacity: u64,
+    placement: Placement,
+    usage: vk::BufferUsageFlags,
 ) -> Option<Slab> {
     let info = vk::BufferCreateInfo::default()
         .size(capacity)
-        .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+        .usage(usage)
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
     let buffer = unsafe { device.create_buffer(&info, None) }.ok()?;
     let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
-    let coherent = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-    let Some(memory_type) = (0..memory.memory_type_count).find(|&i| {
-        requirements.memory_type_bits & (1 << i) != 0
-            && memory.memory_types[i as usize]
-                .property_flags
-                .contains(coherent)
-    }) else {
+    let Some(memory_type) = slab_memory_type(memory, requirements.memory_type_bits, placement)
+    else {
         unsafe { device.destroy_buffer(buffer, None) };
         return None;
     };
@@ -774,28 +1303,27 @@ unsafe fn allocate_slab(
         unsafe { device.destroy_buffer(buffer, None) };
         return None;
     };
-    let mapped = unsafe {
-        device
-            .bind_buffer_memory(buffer, memory, 0)
-            .ok()
-            .and_then(|()| {
-                device
-                    .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
-                    .ok()
-            })
-    };
-    let slab = Slab {
+    let mut slab = Slab {
         buffer,
         memory,
-        mapped: mapped.map_or(0, |ptr| ptr as usize),
+        mapped: None,
         space: SlabSpace {
             capacity,
             ..SlabSpace::default()
         },
     };
-    if slab.mapped == 0 {
+    if unsafe { device.bind_buffer_memory(buffer, memory, 0) }.is_err() {
         unsafe { free_slab(device, &slab) };
         return None;
+    }
+    if placement == Placement::Mapped {
+        match unsafe { device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) } {
+            Ok(ptr) if !ptr.is_null() => slab.mapped = Some(ptr as usize),
+            _ => {
+                unsafe { free_slab(device, &slab) };
+                return None;
+            }
+        }
     }
     Some(slab)
 }
@@ -867,33 +1395,48 @@ unsafe extern "system" fn cmd_copy_buffer_to_image(
     static NO_STAGING: AtomicBool = AtomicBool::new(false);
     static UPLOADED: AtomicBool = AtomicBool::new(false);
     let started = Instant::now();
+    let Some((sources, recording)) = with_tracking(|t| {
+        let sources: Vec<Option<&[u8]>> = regions
+            .iter()
+            .map(|region| unsafe { source_bytes(t, src_buffer, format, region) })
+            .collect();
+        (sources, t.recording(command_buffer))
+    }) else {
+        return;
+    };
+    let mut copies = Vec::with_capacity(regions.len());
     let mut texel_bytes = 0;
-
-    for region in regions {
-        let mapped =
-            with_tracking(|t| unsafe { source_bytes(t, src_buffer, format, region) }).flatten();
-        let Some(mapped) = mapped else {
-            warn_once(
-                &UNMAPPED,
-                "an ETC2 upload's staging buffer is not mapped; that texture stays blank",
-            );
-            continue;
-        };
-        let len = decoded_bytes(format, region);
-        let staged = HOST
-            .lock()
-            .ok()
-            .and_then(|mut host| unsafe { host.as_mut()?.stage(len as u64) });
-        let Some(staged) = staged else {
-            warn_once(
-                &NO_STAGING,
-                "no staging buffer for decoded ETC2 texels; that texture stays blank",
-            );
-            continue;
-        };
-        let staging = unsafe { std::slice::from_raw_parts_mut(staged.mapped as *mut u8, len) };
-        decode_region(format, mapped, region, staging);
-        texel_bytes += len as u64;
+    if let Ok(mut host) = HOST.lock() {
+        if let Some(host) = host.as_mut() {
+            for (region, source) in regions.iter().zip(sources) {
+                let Some(source) = source else {
+                    warn_once(
+                        &UNMAPPED,
+                        "an ETC2 upload's staging buffer is not mapped; that texture stays blank",
+                    );
+                    continue;
+                };
+                let Some(staged) = (unsafe { host.stage(format, region, source, recording) })
+                else {
+                    warn_once(
+                        &NO_STAGING,
+                        "no staging buffer for decoded ETC2 texels; that texture stays blank",
+                    );
+                    continue;
+                };
+                texel_bytes += decoded_bytes(format, region) as u64;
+                copies.push((region, staged));
+            }
+            if copies
+                .iter()
+                .any(|(_, staged)| matches!(staged.release, Release::Decode(_)))
+            {
+                unsafe { gpu::wait_for_decodes(&host.device, command_buffer) };
+            }
+        }
+    }
+    let mut releases = Vec::with_capacity(copies.len());
+    for (region, staged) in copies {
         let copy = vk::BufferImageCopy {
             buffer_offset: staged.offset,
             buffer_row_length: 0,
@@ -903,18 +1446,21 @@ unsafe extern "system" fn cmd_copy_buffer_to_image(
         unsafe {
             host_copy(
                 command_buffer,
-                staged.slab,
+                staged.buffer,
                 dst_image,
                 dst_image_layout,
                 1,
                 &copy,
             )
         };
+        releases.push(staged.release);
+    }
+    if !releases.is_empty() {
         with_tracking(|t| {
             t.decoded
                 .entry(src_buffer.as_raw())
                 .or_default()
-                .push(staged.slab)
+                .extend(releases)
         });
         if !UPLOADED.swap(true, Ordering::Relaxed) {
             tracing::info!(?format, "vk-etc2: first ETC2 texture decoded and uploaded");
@@ -1011,14 +1557,38 @@ mod tests {
     #[test]
     fn idle_slabs_beyond_the_keep_limit_are_given_up_largest_first() {
         let kept = [space(IDLE_SLAB_KEEP_BYTES, 0, 0), space(SLAB_BYTES, 0, 1)];
-        assert_eq!(surplus_idle_slab(kept.into_iter()), None);
+        assert_eq!(
+            surplus_idle_slab(kept.into_iter(), IDLE_SLAB_KEEP_BYTES),
+            None
+        );
         let over = [
             space(SLAB_BYTES, 0, 0),
             space(2 * IDLE_SLAB_KEEP_BYTES, 0, 1),
             space(IDLE_SLAB_KEEP_BYTES, 0, 0),
             space(SLAB_BYTES, 0, 0),
         ];
-        assert_eq!(surplus_idle_slab(over.into_iter()), Some(2));
+        assert_eq!(
+            surplus_idle_slab(over.into_iter(), IDLE_SLAB_KEEP_BYTES),
+            Some(2)
+        );
+        assert_eq!(surplus_idle_slab(kept.into_iter(), SLAB_BYTES), Some(0));
+    }
+
+    #[test]
+    fn device_slabs_prefer_memory_the_cpu_cannot_map() {
+        let mut memory = vk::PhysicalDeviceMemoryProperties {
+            memory_type_count: 3,
+            ..Default::default()
+        };
+        let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        let mapped = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        memory.memory_types[0].property_flags = local | mapped;
+        memory.memory_types[1].property_flags = mapped;
+        memory.memory_types[2].property_flags = local;
+        assert_eq!(slab_memory_type(&memory, 0b111, Placement::Device), Some(2));
+        assert_eq!(slab_memory_type(&memory, 0b011, Placement::Device), Some(0));
+        assert_eq!(slab_memory_type(&memory, 0b110, Placement::Mapped), Some(1));
+        assert_eq!(slab_memory_type(&memory, 0b100, Placement::Mapped), None);
     }
 
     #[test]
