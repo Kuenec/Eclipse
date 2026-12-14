@@ -14562,13 +14562,15 @@ fn call_activity_on_destroy<'local>(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostShutdownStep {
+    LeaveExperience,
     PauseActivities,
     DestroyEngineSurface,
     StopActivities,
     DestroyActivities,
 }
 
-const HOST_SHUTDOWN_SEQUENCE: [HostShutdownStep; 4] = [
+const HOST_SHUTDOWN_SEQUENCE: [HostShutdownStep; 5] = [
+    HostShutdownStep::LeaveExperience,
     HostShutdownStep::PauseActivities,
     HostShutdownStep::DestroyEngineSurface,
     HostShutdownStep::StopActivities,
@@ -14600,6 +14602,11 @@ fn drive_application_shutdown_inner(env: &mut Env) -> Result<(), FrameworkError>
 
     for step in HOST_SHUTDOWN_SEQUENCE {
         match step {
+            HostShutdownStep::LeaveExperience => {
+                if crate::session::experience() == crate::session::Experience::Joined {
+                    remember_shutdown_error(&mut first_error, leave_experience(env));
+                }
+            }
             HostShutdownStep::PauseActivities => {
                 for activity in &activities {
                     remember_shutdown_error(
@@ -14644,6 +14651,24 @@ fn drive_application_shutdown_inner(env: &mut Env) -> Result<(), FrameworkError>
         Some(error) => Err(error),
         None => Ok(()),
     }
+}
+
+fn leave_experience(env: &mut Env) -> Result<(), FrameworkError> {
+    tracing::info!("host shutdown: leaving the experience so Roblox saves its settings");
+    let class = checked(
+        env,
+        "NativeGLInterface class for leaving the experience",
+        |env| env.find_class(jni_str!("com/roblox/engine/jni/NativeGLInterface")),
+    )?;
+    checked(env, "NativeGLInterface.nativeAppBridgeV2LeaveGame", |env| {
+        env.call_static_method(
+            &class,
+            jni_str!("nativeAppBridgeV2LeaveGame"),
+            jni_sig!("()V"),
+            &[],
+        )?
+        .v()
+    })
 }
 
 fn snapshot_live_activities_for_shutdown<'local>(
@@ -14873,6 +14898,7 @@ mod tests {
         assert_eq!(
             HOST_SHUTDOWN_SEQUENCE,
             [
+                HostShutdownStep::LeaveExperience,
                 HostShutdownStep::PauseActivities,
                 HostShutdownStep::DestroyEngineSurface,
                 HostShutdownStep::StopActivities,
