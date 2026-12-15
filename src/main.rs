@@ -55,6 +55,11 @@ const CLIENT_SETTINGS_PATH_SHIM: &[u8] =
     include_bytes!(env!("ECLIPSE_CLIENT_SETTINGS_PATH_SHIM_SO"));
 const MAXIMUM_FRAME_RATE_ROW_FLAG: &str = "FFlagGameBasicSettingsFramerateCap5";
 const NO_RATING_PROMPT_FLAG: &str = "FFlagDisableLegacyRatingPrompt";
+const THUMBNAIL_BATCH_WAIT_FLAGS: [&str; 2] = [
+    "DFIntBatchThumbnailMinWaitMs",
+    "DFIntBatchThumbnailMaxWaitMs",
+];
+const THUMBNAIL_BATCH_WAIT_MS: &str = "300";
 
 const RUN_COMMAND: &str = "run";
 const CHECK_UPDATE_OPTION: &str = "--check-update";
@@ -982,9 +987,14 @@ fn prepend_search_list_entry(
 }
 
 fn client_app_settings_json(fflags: &BTreeMap<String, serde_json::Value>) -> Vec<u8> {
+    let switched_on =
+        [MAXIMUM_FRAME_RATE_ROW_FLAG, NO_RATING_PROMPT_FLAG].map(|flag| (flag, "True"));
+    let thumbnail_waits = THUMBNAIL_BATCH_WAIT_FLAGS.map(|flag| (flag, THUMBNAIL_BATCH_WAIT_MS));
     let mut settings = serde_json::Map::from_iter(
-        [MAXIMUM_FRAME_RATE_ROW_FLAG, NO_RATING_PROMPT_FLAG]
-            .map(|flag| (flag.to_owned(), serde_json::Value::from("True"))),
+        switched_on
+            .into_iter()
+            .chain(thumbnail_waits)
+            .map(|(flag, value)| (flag.to_owned(), serde_json::Value::from(value))),
     );
     settings.extend(fflags.clone());
     format!("{:#}\n", serde_json::Value::Object(settings)).into_bytes()
@@ -5013,14 +5023,26 @@ mod tests {
     }
 
     #[test]
-    fn client_app_settings_show_the_frame_rate_row_and_hide_the_rating_prompt_by_default() {
+    fn eclipse_sets_only_these_fast_flags_on_its_own() {
         assert_eq!(
             client_app_settings(&BTreeMap::new()),
             serde_json::json!({
+                "DFIntBatchThumbnailMaxWaitMs": "300",
+                "DFIntBatchThumbnailMinWaitMs": "300",
                 "FFlagDisableLegacyRatingPrompt": "True",
                 "FFlagGameBasicSettingsFramerateCap5": "True",
             })
         );
+    }
+
+    #[test]
+    fn thumbnail_batches_stay_under_the_five_a_second_roblox_allows_by_default() {
+        const ROBLOX_BATCHES_PER_SECOND: u32 = 5;
+        let settings = client_app_settings(&BTreeMap::new());
+        for flag in super::THUMBNAIL_BATCH_WAIT_FLAGS {
+            let wait_ms: u32 = settings[flag].as_str().unwrap().parse().unwrap();
+            assert!(1000 / wait_ms < ROBLOX_BATCHES_PER_SECOND, "{flag}");
+        }
     }
 
     #[test]
@@ -5032,6 +5054,8 @@ mod tests {
         assert_eq!(
             client_app_settings(&fflags),
             serde_json::json!({
+                "DFIntBatchThumbnailMaxWaitMs": "300",
+                "DFIntBatchThumbnailMinWaitMs": "300",
                 "DFIntExample": 42,
                 "FFlagDisableLegacyRatingPrompt": "True",
                 "FFlagGameBasicSettingsFramerateCap5": "True",
@@ -5048,6 +5072,8 @@ mod tests {
         assert_eq!(
             client_app_settings(&fflags),
             serde_json::json!({
+                "DFIntBatchThumbnailMaxWaitMs": "300",
+                "DFIntBatchThumbnailMinWaitMs": "300",
                 "FFlagDisableLegacyRatingPrompt": "True",
                 "FFlagGameBasicSettingsFramerateCap5": "False",
             })

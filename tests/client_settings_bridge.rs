@@ -238,6 +238,8 @@ fn without_user_fflags_a_spaced_app_data_path_stages_the_default_flag_and_contin
     assert_eq!(
         staged,
         serde_json::json!({
+            "DFIntBatchThumbnailMaxWaitMs": "300",
+            "DFIntBatchThumbnailMinWaitMs": "300",
             "FFlagDisableLegacyRatingPrompt": "True",
             "FFlagGameBasicSettingsFramerateCap5": "True",
         })
@@ -279,6 +281,8 @@ fn an_unreadable_config_stages_only_the_default_flags() {
     assert_eq!(
         staged,
         serde_json::json!({
+            "DFIntBatchThumbnailMaxWaitMs": "300",
+            "DFIntBatchThumbnailMinWaitMs": "300",
             "FFlagDisableLegacyRatingPrompt": "True",
             "FFlagGameBasicSettingsFramerateCap5": "True",
         })
