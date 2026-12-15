@@ -8,7 +8,11 @@ use jni::sys::{jboolean, jint, jlong};
 use jni::vm::JavaVM;
 use jni::{jni_sig, jni_str, Env, EnvUnowned, JValue, NativeMethod};
 
-use super::{checked, show_window_root, view_registry, window_registry, FrameworkError};
+use super::{
+    asset_configuration, checked, resolve_res_value, resolve_resource_identifier, show_window_root,
+    view_registry, window_registry, FrameworkError,
+};
+use crate::apk::res_config::ResConfig;
 use crate::runtime::Vm;
 
 pub(super) const DIALOG_CLASS: &JNIStr = jni_str!("android/app/Dialog");
@@ -37,6 +41,102 @@ pub(super) const ALERT_DIALOG_NATIVES: [(&JNIStr, &JNIStr); 3] = [
         jni_str!("(J[Ljava/lang/String;Landroid/content/DialogInterface$OnClickListener;)V"),
     ),
 ];
+
+const UPGRADE_PROMPT_UPGRADE_STRING: &str = "Application_Upgrade_Action_Upgrade";
+const UPGRADE_PROMPT_NOT_NOW_STRING: &str = "Application_Upgrade_Action_NotNow";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UpgradePromptLabels {
+    upgrade: String,
+    not_now: String,
+}
+
+impl UpgradePromptLabels {
+    fn of_the_app(config: &ResConfig) -> Option<Self> {
+        let label = |name| {
+            let resource = resolve_resource_identifier(name, "string", "");
+            resolve_res_value(resource, config)?.string
+        };
+        Some(Self {
+            upgrade: label(UPGRADE_PROMPT_UPGRADE_STRING)?,
+            not_now: label(UPGRADE_PROMPT_NOT_NOW_STRING)?,
+        })
+    }
+
+    fn not_now_button(
+        &self,
+        buttons: &[(&str, view_registry::ViewHandle)],
+    ) -> Option<view_registry::ViewHandle> {
+        let button = |wanted: &str| {
+            buttons
+                .iter()
+                .find_map(|&(label, view)| (label == wanted).then_some(view))
+        };
+        button(&self.upgrade)?;
+        button(&self.not_now)
+    }
+}
+
+fn labelled_buttons(
+    content: &[view_registry::RenderNode],
+) -> Vec<(&str, view_registry::ViewHandle)> {
+    content
+        .iter()
+        .filter(|view| view.clickable)
+        .filter_map(|view| Some((view.text.as_deref()?, view.handle)))
+        .collect()
+}
+
+fn optional_upgrade_refusal(
+    env: &mut Env,
+    prompt: &JObject,
+    dialog: window_registry::WindowHandle,
+) -> jni::errors::Result<Option<view_registry::ViewHandle>> {
+    let Ok(Some(root)) = window_registry::with_window(dialog, |window| window.root_view) else {
+        return Ok(None);
+    };
+    let content = view_registry::snapshot_subtree(root);
+    let buttons = labelled_buttons(&content);
+    if buttons.len() < 2 {
+        return Ok(None);
+    }
+    let context = env
+        .call_method(
+            prompt,
+            jni_str!("getContext"),
+            jni_sig!("()Landroid/content/Context;"),
+            &[],
+        )?
+        .l()?;
+    let assets = env
+        .call_method(
+            &context,
+            jni_str!("getAssets"),
+            jni_sig!("()Landroid/content/res/AssetManager;"),
+            &[],
+        )?
+        .l()?;
+    let config = asset_configuration::of(env, &assets);
+    Ok(UpgradePromptLabels::of_the_app(&config).and_then(|labels| labels.not_now_button(&buttons)))
+}
+
+fn decline_optional_upgrade(
+    env: &mut Env,
+    prompt: &JObject,
+    dialog: window_registry::WindowHandle,
+) -> jni::errors::Result<bool> {
+    let Some(not_now) = optional_upgrade_refusal(env, prompt, dialog)? else {
+        return Ok(false);
+    };
+    let Ok(button) = view_registry::local_jobject(env, not_now) else {
+        return Ok(false);
+    };
+    let Some(button) = button? else {
+        return Ok(false);
+    };
+    env.call_method(&button, jni_str!("performClick"), jni_sig!("()Z"), &[])?
+        .z()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DialogAction {
@@ -159,6 +259,14 @@ extern "system" fn dialog_native_show<'local>(
     dialog: jlong,
 ) {
     env.with_env(|env| -> jni::errors::Result<()> {
+        if decline_optional_upgrade(env, &this, dialog)? {
+            tracing::info!(
+                target: "android.app.Dialog",
+                dialog,
+                "Dialog.nativeShow: Roblox's optional upgrade prompt is answered Not now and gets no window, because Eclipse installs Roblox updates itself"
+            );
+            return Ok(());
+        }
         let shown = env.new_global_ref(&this)?;
         match set_shown(env, dialog, Some(shown)) {
             Ok(()) => tracing::info!(
@@ -658,5 +766,73 @@ mod tests {
                 .all(|view| view.handle != dialog));
             assert_eq!(fake_jvm::take_exception(), None);
         });
+    }
+
+    struct Prompt {
+        content: jlong,
+        views: Vec<jlong>,
+    }
+
+    impl Prompt {
+        fn with_buttons(labels: &[&str]) -> Self {
+            let content = view_registry::allocate("android.widget.LinearLayout").expect("content");
+            let mut prompt = Self {
+                content,
+                views: Vec::new(),
+            };
+            prompt.add("android.widget.TextView", "Roblox Upgrade");
+            for label in labels {
+                let button = prompt.add("android.widget.Button", label);
+                view_registry::set_clickable(button).expect("clickable button");
+            }
+            prompt
+        }
+
+        fn add(&mut self, class_name: &str, text: &str) -> jlong {
+            let view = view_registry::allocate(class_name).expect("view");
+            view_registry::with_view(view, |state| state.text = Some(text.to_owned()))
+                .expect("view text");
+            view_registry::attach_child(self.content, view, None).expect("attach view");
+            self.views.push(view);
+            view
+        }
+
+        fn not_now_answer(&self) -> Option<jlong> {
+            let labels = UpgradePromptLabels {
+                upgrade: "Upgrade".to_owned(),
+                not_now: "Not now".to_owned(),
+            };
+            labels.not_now_button(&labelled_buttons(&view_registry::snapshot_subtree(
+                self.content,
+            )))
+        }
+    }
+
+    impl Drop for Prompt {
+        fn drop(&mut self) {
+            for &view in self.views.iter().chain([&self.content]) {
+                view_registry::free(view).expect("free view");
+            }
+        }
+    }
+
+    #[test]
+    fn the_optional_upgrade_prompt_is_answered_with_its_not_now_button() {
+        let prompt = Prompt::with_buttons(&["Not now", "Upgrade"]);
+
+        assert_eq!(prompt.not_now_answer(), Some(prompt.views[1]));
+    }
+
+    #[test]
+    fn a_required_upgrade_prompt_and_other_prompts_are_left_to_the_player() {
+        let required = Prompt::with_buttons(&["Upgrade"]);
+        let unrelated = Prompt::with_buttons(&["Not now", "Rate Roblox"]);
+        let mut unclickable = Prompt::with_buttons(&["Upgrade"]);
+        unclickable.add("android.widget.TextView", "Not now");
+
+        assert_eq!(
+            [&required, &unrelated, &unclickable].map(Prompt::not_now_answer),
+            [None, None, None]
+        );
     }
 }
