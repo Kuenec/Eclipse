@@ -24,7 +24,7 @@
   <screenshots>
     <screenshot type="default">
       <caption>The launch window downloading the official Roblox client</caption>
-      <image>https://raw.githubusercontent.com/Kuenec/Eclipse/v0.1.28/packaging/flatpak/screenshots/first-launch.png</image>
+      <image>https://raw.githubusercontent.com/Kuenec/Eclipse/v0.1.29/packaging/flatpak/screenshots/first-launch.png</image>
     </screenshot>
   </screenshots>
   <url type="homepage">https://github.com/Kuenec/Eclipse</url>
@@ -57,6 +57,37 @@
     <color type="primary" scheme_preference="dark">#9e391b</color>
   </branding>
   <releases>
+    <release version="0.1.29" date="2026-12-15">
+      <description>
+        <ul>
+          <li>
+            Roblox's "Roblox Upgrade" pop-up no longer opens while a newer Roblox is only
+            recommended. Eclipse installs Roblox updates itself and answers it with "Not now".
+          </li>
+          <li>
+            Thumbnails on the home page no longer stay blank. Eclipse spaces out Roblox's
+            thumbnail requests so they stay under Roblox's rate limit.
+          </li>
+          <li>
+            Shift lock and volume settings are kept when the window is closed during an
+            experience.
+          </li>
+          <li>
+            Eclipse closes Roblox's pop-up windows before Roblox shuts down, which could crash
+            NVIDIA's driver when Eclipse was closed.
+          </li>
+          <li>
+            Sound returns to the chosen output device after the system's default device changes
+            for a moment.
+          </li>
+          <li>
+            OpenGL ES no longer crashes when the EGL_PLATFORM environment variable names a
+            window system other than the one Eclipse runs on.
+          </li>
+          <li>Downloads are hashed and verified with one cryptography library, AWS-LC.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.28" date="2026-12-10">
       <description>
         <ul>
