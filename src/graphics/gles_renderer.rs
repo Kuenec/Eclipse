@@ -952,23 +952,32 @@ mod tests {
     }
 
     fn draw_in_child(test: &str) {
+        draw_in_child_where(test, |child| child);
+    }
+
+    fn draw_in_child_where(
+        test: &str,
+        environment: impl FnOnce(&mut std::process::Command) -> &mut std::process::Command,
+    ) {
         if std::env::var_os("DISPLAY").is_none() {
             eprintln!("SKIP: no X11 display (DISPLAY unset)");
             return;
         }
         let output = crate::bounded_child::output(
-            std::process::Command::new(
-                std::env::current_exe().expect("the test harness executable must have a path"),
-            )
-            .args([
-                "--exact",
-                &format!("graphics::gles_renderer::tests::{test}"),
-                "--test-threads=1",
-                "--nocapture",
-            ])
-            .env(DRAW_CHILD, "1")
-            .env_remove("WAYLAND_DISPLAY")
-            .env_remove("WAYLAND_SOCKET"),
+            environment(
+                std::process::Command::new(
+                    std::env::current_exe().expect("the test harness executable must have a path"),
+                )
+                .args([
+                    "--exact",
+                    &format!("graphics::gles_renderer::tests::{test}"),
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env(DRAW_CHILD, "1")
+                .env_remove("WAYLAND_DISPLAY")
+                .env_remove("WAYLAND_SOCKET"),
+            ),
             DRAW_CHILD_LIMIT,
         );
         let report = String::from_utf8_lossy(&output.stdout);
@@ -994,6 +1003,14 @@ mod tests {
             }
         };
         draw_on_unmapped_x11_window(&window);
+    }
+
+    #[test]
+    fn an_x11_window_draws_although_the_environment_names_wayland_as_the_egl_platform() {
+        draw_in_child_where(
+            "x11_window_draws_views_text_and_canvases_with_opengl_es_only",
+            |child| child.env("EGL_PLATFORM", "wayland"),
+        );
     }
 
     #[test]

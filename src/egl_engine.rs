@@ -10,11 +10,15 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::window::{Window, WindowAttributes, WindowId};
 
-type EglApi = egl::EGL1_4;
+type EglApi = egl::EGL1_5;
 
 pub(crate) type EglInstance = egl::DynamicInstance<EglApi>;
 
 const EGL_OPENGL_ES2_BIT: egl::Int = 0x0004;
+
+pub(crate) const EGL_PLATFORM_X11_KHR: egl::Enum = 0x31D5;
+
+pub(crate) const EGL_PLATFORM_WAYLAND_KHR: egl::Enum = 0x31D8;
 
 pub(crate) const MIN_ENGINE_EDGE: u32 = 2;
 
@@ -128,17 +132,21 @@ pub(crate) fn initialized_display(
     egl: &EglInstance,
     display_handle: RawDisplayHandle,
 ) -> Result<egl::Display, EglError> {
-    let native_display: egl::NativeDisplayType = match display_handle {
-        RawDisplayHandle::Wayland(d) => d.display.as_ptr(),
-        RawDisplayHandle::Xlib(d) => match d.display {
-            Some(p) => p.as_ptr(),
-            None => egl::DEFAULT_DISPLAY,
-        },
+    let (platform, native_display): (egl::Enum, egl::NativeDisplayType) = match display_handle {
+        RawDisplayHandle::Wayland(d) => (EGL_PLATFORM_WAYLAND_KHR, d.display.as_ptr()),
+        RawDisplayHandle::Xlib(d) => (
+            EGL_PLATFORM_X11_KHR,
+            match d.display {
+                Some(p) => p.as_ptr(),
+                None => egl::DEFAULT_DISPLAY,
+            },
+        ),
         _ => return Err(EglError::UnsupportedDisplay),
     };
 
-    let display = unsafe { egl.get_display(native_display) }
-        .ok_or_else(|| EglError::Display("eglGetDisplay returned EGL_NO_DISPLAY".into()))?;
+    let display =
+        unsafe { egl.get_platform_display(platform, native_display, &[egl::ATTRIB_NONE]) }
+            .map_err(|e| EglError::Display(format!("eglGetPlatformDisplay failed: {e}")))?;
     egl.initialize(display)
         .map_err(|e| EglError::Display(format!("eglInitialize failed: {e}")))?;
     Ok(display)

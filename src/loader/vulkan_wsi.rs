@@ -1662,14 +1662,15 @@ mod tests {
         egl.terminate(display).expect("eglTerminate");
     }
 
-    #[test]
-    fn x11_window_backs_the_engine_vulkan_and_egl_surfaces() {
-        if std::env::var_os(X11_SURFACE_CHILD).is_none() {
-            if std::env::var_os("DISPLAY").is_none() {
-                eprintln!("SKIP: no X11 display (DISPLAY unset)");
-                return;
-            }
-            let output = crate::bounded_child::output(
+    fn engine_surfaces_in_child(
+        environment: impl FnOnce(&mut std::process::Command) -> &mut std::process::Command,
+    ) {
+        if std::env::var_os("DISPLAY").is_none() {
+            eprintln!("SKIP: no X11 display (DISPLAY unset)");
+            return;
+        }
+        let output = crate::bounded_child::output(
+            environment(
                 std::process::Command::new(
                     std::env::current_exe().expect("the test harness executable must have a path"),
                 )
@@ -1683,15 +1684,27 @@ mod tests {
                 .env(X11_SURFACE_CHILD, "1")
                 .env_remove("WAYLAND_DISPLAY")
                 .env_remove("WAYLAND_SOCKET"),
-                X11_SURFACE_CHILD_LIMIT,
-            );
-            let report = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && report.contains("1 passed"),
-                "status={:?}, stdout={report}, stderr={}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            );
+            ),
+            X11_SURFACE_CHILD_LIMIT,
+        );
+        let report = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && report.contains("1 passed"),
+            "status={:?}, stdout={report}, stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn an_x11_window_backs_the_engine_surfaces_although_the_environment_names_wayland_for_egl() {
+        engine_surfaces_in_child(|child| child.env("EGL_PLATFORM", "wayland"));
+    }
+
+    #[test]
+    fn x11_window_backs_the_engine_vulkan_and_egl_surfaces() {
+        if std::env::var_os(X11_SURFACE_CHILD).is_none() {
+            engine_surfaces_in_child(|child| child);
             return;
         }
         let window = match UnmappedXlibWindow::open(64, 64) {

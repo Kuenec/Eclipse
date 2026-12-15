@@ -2823,11 +2823,30 @@ pub fn run_input_test() -> Result<String, String> {
     ))
 }
 
-fn resolve_egl_display_target(display_id: usize, wsi: Option<usize>) -> usize {
-    if display_id == 0 {
-        wsi.unwrap_or(0)
-    } else {
-        display_id
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EglDisplayRequest {
+    OfTheHostWindow {
+        platform: khronos_egl::Enum,
+        native_display: usize,
+    },
+    AsAsked(usize),
+}
+
+fn egl_display_request(
+    display_id: usize,
+    wsi: Option<ndk_registry::WsiTarget>,
+) -> EglDisplayRequest {
+    match wsi {
+        Some(target) if display_id == 0 => EglDisplayRequest::OfTheHostWindow {
+            platform: match target {
+                ndk_registry::WsiTarget::Wayland { .. } => {
+                    crate::egl_engine::EGL_PLATFORM_WAYLAND_KHR
+                }
+                ndk_registry::WsiTarget::Xlib { .. } => crate::egl_engine::EGL_PLATFORM_X11_KHR,
+            },
+            native_display: target.native_display(),
+        },
+        _ => EglDisplayRequest::AsAsked(display_id),
     }
 }
 
@@ -2862,34 +2881,55 @@ pub(super) fn host_library_symbol(soname: &str, symbol: &std::ffi::CStr) -> Resu
     Ok(sym as usize)
 }
 
-fn host_egl_get_display() -> Option<usize> {
-    static HOST_EGL_GET_DISPLAY: OnceLock<Option<usize>> = OnceLock::new();
-    *HOST_EGL_GET_DISPLAY.get_or_init(|| {
-        match host_library_symbol(HOST_EGL_SONAME, c"eglGetDisplay") {
-            Ok(addr) => Some(addr),
-            Err(e) => {
-                tracing::error!(
-                    error = %e,
-                    "host eglGetDisplay unavailable; eglGetDisplay returns EGL_NO_DISPLAY"
-                );
-                None
-            }
+fn host_egl_entry(resolved: &OnceLock<Option<usize>>, entry: &std::ffi::CStr) -> Option<usize> {
+    *resolved.get_or_init(|| match host_library_symbol(HOST_EGL_SONAME, entry) {
+        Ok(addr) => Some(addr),
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                ?entry,
+                "a host EGL display entry is unavailable; eglGetDisplay returns EGL_NO_DISPLAY"
+            );
+            None
         }
     })
 }
 
-unsafe extern "C" fn eclipse_egl_get_display(display_id: *mut c_void) -> *mut c_void {
-    let Some(host) = host_egl_get_display() else {
-        return std::ptr::null_mut();
-    };
-    let target = resolve_egl_display_target(
-        display_id as usize,
-        ndk_registry::wsi_target().map(ndk_registry::WsiTarget::native_display),
-    );
+fn host_egl_get_display() -> Option<usize> {
+    static HOST_EGL_GET_DISPLAY: OnceLock<Option<usize>> = OnceLock::new();
+    host_egl_entry(&HOST_EGL_GET_DISPLAY, c"eglGetDisplay")
+}
 
-    let host_fn: unsafe extern "C" fn(*mut c_void) -> *mut c_void =
-        unsafe { std::mem::transmute(host) };
-    unsafe { host_fn(target as *mut c_void) }
+fn host_egl_get_platform_display() -> Option<usize> {
+    static HOST_EGL_GET_PLATFORM_DISPLAY: OnceLock<Option<usize>> = OnceLock::new();
+    host_egl_entry(&HOST_EGL_GET_PLATFORM_DISPLAY, c"eglGetPlatformDisplay")
+}
+
+unsafe extern "C" fn eclipse_egl_get_display(display_id: *mut c_void) -> *mut c_void {
+    match egl_display_request(display_id as usize, ndk_registry::wsi_target()) {
+        EglDisplayRequest::OfTheHostWindow {
+            platform,
+            native_display,
+        } => {
+            let Some(host) = host_egl_get_platform_display() else {
+                return std::ptr::null_mut();
+            };
+            let host_fn: unsafe extern "C" fn(
+                khronos_egl::Enum,
+                *mut c_void,
+                *const khronos_egl::Attrib,
+            ) -> *mut c_void = unsafe { std::mem::transmute(host) };
+            unsafe { host_fn(platform, native_display as *mut c_void, std::ptr::null()) }
+        }
+        EglDisplayRequest::AsAsked(display_id) => {
+            let Some(host) = host_egl_get_display() else {
+                return std::ptr::null_mut();
+            };
+            let host_fn: unsafe extern "C" fn(*mut c_void) -> *mut c_void =
+                unsafe { std::mem::transmute(host) };
+            unsafe { host_fn(display_id as *mut c_void) }
+        }
+    }
 }
 
 unsafe extern "C" fn eclipse_anativewindow_fromsurface(
@@ -5782,43 +5822,64 @@ mod tests {
     }
 
     #[test]
-    fn resolve_egl_display_target_maps_default_display_to_the_recorded_window_display() {
+    fn the_default_egl_display_is_the_host_window_display_on_its_named_platform() {
         let window_display: usize = 0x5000_1000;
+        let on_x11 = ndk_registry::WsiTarget::Xlib {
+            display: window_display,
+            window: 7,
+        };
+        let on_wayland = ndk_registry::WsiTarget::Wayland {
+            display: window_display,
+            surface: 0x5000_2000,
+        };
 
         assert_eq!(
-            resolve_egl_display_target(0, Some(window_display)),
-            window_display,
-            "EGL_DEFAULT_DISPLAY remaps to the recorded wl_display or Xlib Display*"
+            egl_display_request(0, Some(on_x11)),
+            EglDisplayRequest::OfTheHostWindow {
+                platform: crate::egl_engine::EGL_PLATFORM_X11_KHR,
+                native_display: window_display,
+            },
+            "EGL_DEFAULT_DISPLAY is the recorded Xlib Display*, named as X11"
         );
 
         assert_eq!(
-            resolve_egl_display_target(0, None),
-            0,
+            egl_display_request(0, Some(on_wayland)),
+            EglDisplayRequest::OfTheHostWindow {
+                platform: crate::egl_engine::EGL_PLATFORM_WAYLAND_KHR,
+                native_display: window_display,
+            },
+            "EGL_DEFAULT_DISPLAY is the recorded wl_display, named as Wayland"
+        );
+
+        assert_eq!(
+            egl_display_request(0, None),
+            EglDisplayRequest::AsAsked(0),
             "EGL_DEFAULT_DISPLAY passes through while no host window is recorded"
         );
 
         assert_eq!(
-            resolve_egl_display_target(0xABCD, Some(window_display)),
-            0xABCD,
+            egl_display_request(0xABCD, Some(on_x11)),
+            EglDisplayRequest::AsAsked(0xABCD),
             "a non-default display_id is never rewritten once a window is recorded"
         );
 
         assert_eq!(
-            resolve_egl_display_target(0xABCD, None),
-            0xABCD,
+            egl_display_request(0xABCD, None),
+            EglDisplayRequest::AsAsked(0xABCD),
             "a non-default display_id is never rewritten before a window is recorded"
         );
     }
 
     #[test]
-    fn host_egl_get_display_loads_the_egl_runtime_soname() {
+    fn the_host_egl_display_entries_load_from_the_egl_runtime_soname() {
         if let Err(e) = host_library_symbol(HOST_EGL_SONAME, c"eglGetDisplay") {
             eprintln!("SKIP: host {HOST_EGL_SONAME} is not installed ({e})");
             return;
         }
         assert!(
-            host_egl_get_display().is_some(),
-            "eglGetDisplay must resolve whenever {HOST_EGL_SONAME} is installed"
+            host_egl_get_display().is_some() && host_egl_get_platform_display().is_some(),
+            "eglGetDisplay and eglGetPlatformDisplay must resolve whenever {HOST_EGL_SONAME} is \
+             installed"
         );
     }
 
