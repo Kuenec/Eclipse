@@ -929,6 +929,19 @@ impl ApplicationHandler<crate::framework::HostWake> for GameWindow<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuntimeShutdownStep {
+    CloseDialogWindows,
+    StopAndroid,
+    RetireWebEngine,
+}
+
+const RUNTIME_SHUTDOWN_SEQUENCE: [RuntimeShutdownStep; 3] = [
+    RuntimeShutdownStep::CloseDialogWindows,
+    RuntimeShutdownStep::StopAndroid,
+    RuntimeShutdownStep::RetireWebEngine,
+];
+
 fn pass_key_to_engine(
     vm: &crate::runtime::Vm,
     action: crate::framework::KeyAction,
@@ -1615,14 +1628,25 @@ impl GameWindow<'_> {
         let Some(vm) = self.vm else {
             return;
         };
-
-        if let Err(error) = crate::framework::drive_application_shutdown_lifecycle(vm) {
-            tracing::warn!(
-                error = %error,
-                "host shutdown: Android lifecycle reported an error; continuing remaining teardown"
-            );
+        for step in RUNTIME_SHUTDOWN_SEQUENCE {
+            match step {
+                RuntimeShutdownStep::CloseDialogWindows => self.dialogs.close(),
+                RuntimeShutdownStep::StopAndroid => {
+                    if let Err(error) = crate::framework::drive_application_shutdown_lifecycle(vm) {
+                        tracing::warn!(
+                            error = %error,
+                            "host shutdown: Android lifecycle reported an error; continuing remaining teardown"
+                        );
+                    }
+                }
+                RuntimeShutdownStep::RetireWebEngine => {
+                    crate::framework::lifecycle::retire_web_engine(
+                        vm,
+                        std::time::Duration::from_secs(10),
+                    );
+                }
+            }
         }
-        crate::framework::lifecycle::retire_web_engine(vm, std::time::Duration::from_secs(10));
     }
 
     fn handle_primary_press(&mut self) {
@@ -6535,6 +6559,18 @@ mod tests {
     use super::*;
     use crate::framework::view_registry::WRAP_CONTENT;
     use unmapped_xlib_window::UnmappedXlibWindow;
+
+    #[test]
+    fn dialog_windows_close_before_roblox_destroys_its_vulkan_instance() {
+        assert_eq!(
+            RUNTIME_SHUTDOWN_SEQUENCE,
+            [
+                RuntimeShutdownStep::CloseDialogWindows,
+                RuntimeShutdownStep::StopAndroid,
+                RuntimeShutdownStep::RetireWebEngine,
+            ]
+        );
+    }
 
     #[test]
     fn events_of_a_closed_window_never_reach_the_game_window() {

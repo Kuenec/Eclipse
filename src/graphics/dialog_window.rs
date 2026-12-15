@@ -326,9 +326,21 @@ impl OpenDialog {
     }
 }
 
-#[derive(Default)]
+enum Windows {
+    Following(Vec<OpenDialog>),
+    Closed,
+}
+
 pub(super) struct DialogWindows {
-    open: Vec<OpenDialog>,
+    windows: Windows,
+}
+
+impl Default for DialogWindows {
+    fn default() -> Self {
+        Self {
+            windows: Windows::Following(Vec::new()),
+        }
+    }
 }
 
 impl DialogWindows {
@@ -338,14 +350,20 @@ impl DialogWindows {
         showing: &[DialogView],
         graphics: crate::gpu::Graphics,
     ) {
-        self.open
-            .retain(|dialog| showing.iter().any(|view| view.handle == dialog.handle));
+        self.follow(showing, |view| OpenDialog::open(event_loop, view, graphics));
+    }
+
+    fn follow(
+        &mut self,
+        showing: &[DialogView],
+        mut open_window: impl FnMut(&DialogView) -> Option<OpenDialog>,
+    ) {
+        let Windows::Following(open) = &mut self.windows else {
+            return;
+        };
+        open.retain(|dialog| showing.iter().any(|view| view.handle == dialog.handle));
         for view in showing {
-            match self
-                .open
-                .iter_mut()
-                .find(|dialog| dialog.handle == view.handle)
-            {
+            match open.iter_mut().find(|dialog| dialog.handle == view.handle) {
                 Some(dialog) => {
                     let content = DialogContent::of(view);
                     if content != dialog.content {
@@ -354,23 +372,35 @@ impl DialogWindows {
                         dialog.window.request_redraw();
                     }
                 }
-                None => self
-                    .open
-                    .extend(OpenDialog::open(event_loop, view, graphics)),
+                None => open.extend(open_window(view)),
             }
         }
     }
 
+    pub(super) fn close(&mut self) {
+        self.windows = Windows::Closed;
+    }
+
+    fn open(&self) -> &[OpenDialog] {
+        match &self.windows {
+            Windows::Following(open) => open,
+            Windows::Closed => &[],
+        }
+    }
+
     pub(super) fn owns(&self, id: WindowId) -> bool {
-        self.open.iter().any(|dialog| dialog.window.id() == id)
+        self.open().iter().any(|dialog| dialog.window.id() == id)
     }
 
     pub(super) fn focused(&self) -> bool {
-        self.open.iter().any(|dialog| dialog.focused)
+        self.open().iter().any(|dialog| dialog.focused)
     }
 
     pub(super) fn window_event(&mut self, vm: &Vm, id: WindowId, event: WindowEvent) {
-        if let Some(dialog) = self.open.iter_mut().find(|dialog| dialog.window.id() == id) {
+        let Windows::Following(open) = &mut self.windows else {
+            return;
+        };
+        if let Some(dialog) = open.iter_mut().find(|dialog| dialog.window.id() == id) {
             dialog.window_event(vm, event);
         }
     }
@@ -509,6 +539,32 @@ mod tests {
                 .collect();
             assert_eq!(actions, Vec::from_iter(action), "{row}");
         }
+    }
+
+    #[test]
+    fn closed_dialog_windows_stay_closed_while_android_still_shows_a_dialog() {
+        let showing = [DialogView {
+            handle: 7,
+            title: "Update".to_owned(),
+            message: None,
+            buttons: [0; 3],
+            items: Vec::new(),
+            root_view: None,
+        }];
+        let mut asked = 0;
+        let mut windows = DialogWindows::default();
+        windows.follow(&showing, |_| {
+            asked += 1;
+            None
+        });
+        assert_eq!(asked, 1);
+
+        windows.close();
+        windows.follow(&showing, |_| {
+            asked += 1;
+            None
+        });
+        assert_eq!(asked, 1);
     }
 
     #[test]
