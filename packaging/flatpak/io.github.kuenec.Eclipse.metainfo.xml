@@ -24,7 +24,7 @@
   <screenshots>
     <screenshot type="default">
       <caption>The launch window downloading the official Roblox client</caption>
-      <image>https://raw.githubusercontent.com/Kuenec/Eclipse/v0.1.29/packaging/flatpak/screenshots/first-launch.png</image>
+      <image>https://raw.githubusercontent.com/Kuenec/Eclipse/v0.1.30/packaging/flatpak/screenshots/first-launch.png</image>
     </screenshot>
   </screenshots>
   <url type="homepage">https://github.com/Kuenec/Eclipse</url>
@@ -57,6 +57,18 @@
     <color type="primary" scheme_preference="dark">#9e391b</color>
   </branding>
   <releases>
+    <release version="0.1.30" date="2026-12-21">
+      <description>
+        <ul>
+          <li>
+            Roblox no longer runs out of graphics memory and crashes after a long session on
+            graphics cards without ETC2 texture support, such as NVIDIA's. Eclipse now keeps
+            Roblox's compressed textures compressed on the graphics card, where they take a
+            quarter of the memory they took before, or less.
+          </li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.29" date="2026-12-15">
       <description>
         <ul>
