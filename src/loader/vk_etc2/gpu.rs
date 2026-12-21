@@ -5,17 +5,17 @@ use ash::vk;
 use ash::vk::Handle;
 
 use super::{
-    decoded_bytes, read_mapped, region_layout, Etc2Format, Placement, SlabPool,
+    read_mapped, region_layout, transcoded_bytes, BcFormat, BlockFormats, Placement, SlabPool,
     IDLE_SLAB_KEEP_BYTES,
 };
 
-const DECODE_SPV: &[u8] = include_bytes!("../../../shaders/etc2_decode.comp.spv");
+const TRANSCODE_SPV: &[u8] = include_bytes!("../../../shaders/etc2_to_bc.comp.spv");
 const GROUP_BLOCKS: u32 = 8;
 const WORD_BYTES: u64 = 4;
-const PUSH_BYTES: u32 = 32;
-const DECODE_SETS: u32 = 256;
+const PUSH_BYTES: u32 = 36;
+const TRANSCODE_SETS: u32 = 256;
 const PREPARED_COMPRESSED_SLABS: usize = 1;
-const PREPARED_DECODED_SLABS: usize = 4;
+const PREPARED_TRANSCODED_SLABS: usize = 4;
 const COMPRESSED_IDLE_KEEP_BYTES: u64 = 64 * 1024 * 1024;
 
 static UNSUBMITTED: AtomicUsize = AtomicUsize::new(0);
@@ -24,7 +24,7 @@ pub(super) fn any_unsubmitted() -> bool {
     UNSUBMITTED.load(Ordering::Acquire) > 0
 }
 
-pub(super) unsafe fn wait_for_decodes(device: &ash::Device, command_buffer: vk::CommandBuffer) {
+pub(super) unsafe fn wait_for_transcodes(device: &ash::Device, command_buffer: vk::CommandBuffer) {
     let barrier = vk::MemoryBarrier::default()
         .src_access_mask(vk::AccessFlags::SHADER_WRITE)
         .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
@@ -43,28 +43,38 @@ pub(super) unsafe fn wait_for_decodes(device: &ash::Device, command_buffer: vk::
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct DecodeRegion {
+struct TranscodeRegion {
     src_offset: u32,
     src_layer_stride: u32,
     dst_offset: u32,
     dst_layer_stride: u32,
-    blocks_per_row: u32,
-    width: u32,
-    height: u32,
-    block_words: u32,
+    src_blocks_per_row: u32,
+    blocks_wide: u32,
+    blocks_high: u32,
+    etc2_block_words: u32,
+    bc_format: u32,
 }
 
-impl DecodeRegion {
+const fn shader_bc_format(bc: BcFormat) -> u32 {
+    match bc {
+        BcFormat::Bc1 => 0,
+        BcFormat::Bc3 => 1,
+        BcFormat::Bc7 => 2,
+    }
+}
+
+impl TranscodeRegion {
     fn bytes(&self) -> [u8; PUSH_BYTES as usize] {
         let words = [
             self.src_offset,
             self.src_layer_stride,
             self.dst_offset,
             self.dst_layer_stride,
-            self.blocks_per_row,
-            self.width,
-            self.height,
-            self.block_words,
+            self.src_blocks_per_row,
+            self.blocks_wide,
+            self.blocks_high,
+            self.etc2_block_words,
+            self.bc_format,
         ];
         let mut bytes = [0; PUSH_BYTES as usize];
         for (chunk, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
@@ -75,49 +85,50 @@ impl DecodeRegion {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Decode {
-    region: DecodeRegion,
+pub(super) struct Transcode {
+    region: TranscodeRegion,
     groups: [u32; 3],
 }
 
-impl Decode {
+impl Transcode {
     pub(super) fn new(
-        format: Etc2Format,
+        formats: BlockFormats,
         region: &vk::BufferImageCopy,
         compressed_offset: u64,
-        decoded_offset: u64,
+        transcoded_offset: u64,
     ) -> Option<Self> {
-        let layout = region_layout(format, region);
-        let width = region.image_extent.width;
-        let height = region.image_extent.height;
+        let layout = region_layout(formats.etc2, region);
+        let blocks_wide = u32::try_from(layout.blocks_wide).ok()?;
+        let blocks_high = u32::try_from(layout.blocks_high).ok()?;
         let word = |bytes: u64| {
             bytes
                 .is_multiple_of(WORD_BYTES)
                 .then(|| u32::try_from(bytes / WORD_BYTES).ok())
                 .flatten()
         };
-        let decode_region = DecodeRegion {
+        let transcode_region = TranscodeRegion {
             src_offset: word(compressed_offset)?,
             src_layer_stride: word(layout.layer_bytes as u64)?,
-            dst_offset: word(decoded_offset)?,
-            dst_layer_stride: width.checked_mul(height)?,
-            blocks_per_row: u32::try_from(layout.blocks_per_row).ok()?,
-            width,
-            height,
-            block_words: word(format.block_bytes() as u64)?,
+            dst_offset: word(transcoded_offset)?,
+            dst_layer_stride: word(layout.transcoded_layer_bytes(formats.bc) as u64)?,
+            src_blocks_per_row: u32::try_from(layout.blocks_per_row).ok()?,
+            blocks_wide,
+            blocks_high,
+            etc2_block_words: word(formats.etc2.block_bytes() as u64)?,
+            bc_format: shader_bc_format(formats.bc),
         };
         Some(Self {
-            region: decode_region,
+            region: transcode_region,
             groups: [
-                width.div_ceil(4).div_ceil(GROUP_BLOCKS),
-                height.div_ceil(4).div_ceil(GROUP_BLOCKS),
+                blocks_wide.div_ceil(GROUP_BLOCKS),
+                blocks_high.div_ceil(GROUP_BLOCKS),
                 u32::try_from(layout.layers).ok()?,
             ],
         })
     }
 }
 
-pub(super) struct DecodePipeline {
+pub(super) struct TranscodePipeline {
     shader: vk::ShaderModule,
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
@@ -125,7 +136,7 @@ pub(super) struct DecodePipeline {
     descriptors: vk::DescriptorPool,
 }
 
-impl DecodePipeline {
+impl TranscodePipeline {
     pub(super) unsafe fn new(device: &ash::Device, sets: u32) -> Result<Self, vk::Result> {
         let mut built = Self {
             shader: vk::ShaderModule::null(),
@@ -144,7 +155,7 @@ impl DecodePipeline {
     }
 
     unsafe fn create(&mut self, device: &ash::Device, sets: u32) -> Result<(), vk::Result> {
-        let code = ash::util::read_spv(&mut std::io::Cursor::new(DECODE_SPV))
+        let code = ash::util::read_spv(&mut std::io::Cursor::new(TRANSCODE_SPV))
             .map_err(|_| vk::Result::ERROR_INVALID_SHADER_NV)?;
         self.shader = unsafe {
             device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
@@ -202,8 +213,8 @@ impl DecodePipeline {
     pub(super) unsafe fn descriptor_set(
         &self,
         device: &ash::Device,
-        blocks: vk::Buffer,
-        texels: vk::Buffer,
+        etc2_blocks: vk::Buffer,
+        bc_blocks: vk::Buffer,
     ) -> Result<vk::DescriptorSet, vk::Result> {
         let layouts = [self.set_layout];
         let set = unsafe {
@@ -213,7 +224,7 @@ impl DecodePipeline {
                     .set_layouts(&layouts),
             )
         }?[0];
-        let buffers = [blocks, texels].map(|buffer| {
+        let buffers = [etc2_blocks, bc_blocks].map(|buffer| {
             [vk::DescriptorBufferInfo::default()
                 .buffer(buffer)
                 .range(vk::WHOLE_SIZE)]
@@ -231,7 +242,7 @@ impl DecodePipeline {
 
     pub(super) unsafe fn free_set(&self, device: &ash::Device, set: vk::DescriptorSet) {
         if let Err(error) = unsafe { device.free_descriptor_sets(self.descriptors, &[set]) } {
-            tracing::warn!(%error, "vk-etc2: freeing a decode descriptor set failed");
+            tracing::warn!(%error, "vk-etc2: freeing a transcode descriptor set failed");
         }
     }
 
@@ -250,9 +261,9 @@ impl DecodePipeline {
         device: &ash::Device,
         command_buffer: vk::CommandBuffer,
         set: vk::DescriptorSet,
-        decode: &Decode,
+        transcode: &Transcode,
     ) {
-        let [x, y, z] = decode.groups;
+        let [x, y, z] = transcode.groups;
         unsafe {
             device.cmd_bind_descriptor_sets(
                 command_buffer,
@@ -267,7 +278,7 @@ impl DecodePipeline {
                 self.layout,
                 vk::ShaderStageFlags::COMPUTE,
                 0,
-                &decode.region.bytes(),
+                &transcode.region.bytes(),
             );
             device.cmd_dispatch(command_buffer, x, y, z);
         }
@@ -291,16 +302,16 @@ pub(super) struct Recording {
 }
 
 #[derive(Debug)]
-pub(super) struct DecodeRelease {
+pub(super) struct TranscodeRelease {
     compressed: vk::Buffer,
-    decoded: vk::Buffer,
+    transcoded: vk::Buffer,
     command_buffer: vk::CommandBuffer,
 }
 
-pub(super) struct DecodeStaged {
+pub(super) struct TranscodeStaged {
     pub(super) buffer: vk::Buffer,
     pub(super) offset: u64,
-    pub(super) release: DecodeRelease,
+    pub(super) release: TranscodeRelease,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -320,10 +331,10 @@ struct Owned {
     users: usize,
 }
 
-pub(super) struct GpuDecoder {
-    pipeline: DecodePipeline,
+pub(super) struct GpuTranscoder {
+    pipeline: TranscodePipeline,
     compressed: SlabPool,
-    decoded: SlabPool,
+    transcoded: SlabPool,
     sets: HashMap<(u64, u64), vk::DescriptorSet>,
     pools: HashMap<u32, vk::CommandPool>,
     pairings: HashMap<u64, Pairing>,
@@ -331,7 +342,7 @@ pub(super) struct GpuDecoder {
     compute_families: Vec<bool>,
 }
 
-impl GpuDecoder {
+impl GpuTranscoder {
     pub(super) unsafe fn new(
         device: &ash::Device,
         memory: &vk::PhysicalDeviceMemoryProperties,
@@ -344,25 +355,25 @@ impl GpuDecoder {
         if !compute_families.contains(&true) {
             return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
         }
-        let pipeline = unsafe { DecodePipeline::new(device, DECODE_SETS) }?;
+        let pipeline = unsafe { TranscodePipeline::new(device, TRANSCODE_SETS) }?;
         let mut compressed = SlabPool::new(
             Placement::Mapped,
             vk::BufferUsageFlags::STORAGE_BUFFER,
             COMPRESSED_IDLE_KEEP_BYTES,
         );
-        let mut decoded = SlabPool::new(
+        let mut transcoded = SlabPool::new(
             Placement::Device,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
             IDLE_SLAB_KEEP_BYTES,
         );
         unsafe {
             compressed.prepare(device, memory, PREPARED_COMPRESSED_SLABS);
-            decoded.prepare(device, memory, PREPARED_DECODED_SLABS);
+            transcoded.prepare(device, memory, PREPARED_TRANSCODED_SLABS);
         }
         Ok(Self {
             pipeline,
             compressed,
-            decoded,
+            transcoded,
             sets: HashMap::new(),
             pools: HashMap::new(),
             pairings: HashMap::new(),
@@ -376,22 +387,22 @@ impl GpuDecoder {
     }
 
     pub(super) fn device_bytes(&self) -> u64 {
-        self.decoded.capacity()
+        self.transcoded.capacity()
     }
 
     pub(super) fn slabs_added(&self) -> u64 {
-        self.compressed.added + self.decoded.added
+        self.compressed.added + self.transcoded.added
     }
 
     pub(super) unsafe fn stage(
         &mut self,
         device: &ash::Device,
         memory: &vk::PhysicalDeviceMemoryProperties,
-        format: Etc2Format,
+        formats: BlockFormats,
         region: &vk::BufferImageCopy,
         source: &[u8],
         recording: Recording,
-    ) -> Option<DecodeStaged> {
+    ) -> Option<TranscodeStaged> {
         let computes = self
             .compute_families
             .get(recording.family as usize)
@@ -405,36 +416,37 @@ impl GpuDecoder {
             unsafe { self.release_slab(device, Placement::Mapped, compressed.slab) };
             return None;
         };
-        let decoded_len = decoded_bytes(format, region) as u64;
-        let Some(decoded) = (unsafe { self.decoded.stage(device, memory, decoded_len) }) else {
+        let transcoded_len = transcoded_bytes(formats, region) as u64;
+        let Some(transcoded) = (unsafe { self.transcoded.stage(device, memory, transcoded_len) })
+        else {
             unsafe { self.release_slab(device, Placement::Mapped, compressed.slab) };
             return None;
         };
-        let prepared =
-            Decode::new(format, region, compressed.offset, decoded.offset).and_then(|decode| {
-                let set = unsafe { self.set(device, compressed.slab, decoded.slab) }?;
+        let prepared = Transcode::new(formats, region, compressed.offset, transcoded.offset)
+            .and_then(|transcode| {
+                let set = unsafe { self.set(device, compressed.slab, transcoded.slab) }?;
                 let ours = unsafe { self.recording(device, recording) }?;
-                Some((decode, set, ours))
+                Some((transcode, set, ours))
             });
-        let Some((decode, set, ours)) = prepared else {
+        let Some((transcode, set, ours)) = prepared else {
             unsafe {
                 self.release_slab(device, Placement::Mapped, compressed.slab);
-                self.release_slab(device, Placement::Device, decoded.slab);
+                self.release_slab(device, Placement::Device, transcoded.slab);
             }
             return None;
         };
         let blocks = unsafe { std::slice::from_raw_parts_mut(mapped as *mut u8, source.len()) };
         read_mapped(source, blocks);
-        unsafe { self.pipeline.record(device, ours, set, &decode) };
+        unsafe { self.pipeline.record(device, ours, set, &transcode) };
         if let Some(owned) = self.owned.get_mut(&ours.as_raw()) {
             owned.users += 1;
         }
-        Some(DecodeStaged {
-            buffer: decoded.slab,
-            offset: decoded.offset,
-            release: DecodeRelease {
+        Some(TranscodeStaged {
+            buffer: transcoded.slab,
+            offset: transcoded.offset,
+            release: TranscodeRelease {
                 compressed: compressed.slab,
-                decoded: decoded.slab,
+                transcoded: transcoded.slab,
                 command_buffer: ours,
             },
         })
@@ -444,15 +456,15 @@ impl GpuDecoder {
         &mut self,
         device: &ash::Device,
         compressed: vk::Buffer,
-        decoded: vk::Buffer,
+        transcoded: vk::Buffer,
     ) -> Option<vk::DescriptorSet> {
-        let key = (compressed.as_raw(), decoded.as_raw());
+        let key = (compressed.as_raw(), transcoded.as_raw());
         if let Some(&set) = self.sets.get(&key) {
             return Some(set);
         }
-        let set = unsafe { self.pipeline.descriptor_set(device, compressed, decoded) }
+        let set = unsafe { self.pipeline.descriptor_set(device, compressed, transcoded) }
             .inspect_err(|error| {
-                tracing::warn!(%error, "vk-etc2: no descriptor set for an ETC2 decode");
+                tracing::warn!(%error, "vk-etc2: no descriptor set for an ETC2 transcode");
             })
             .ok()?;
         self.sets.insert(key, set);
@@ -516,7 +528,7 @@ impl GpuDecoder {
         match unsafe { device.end_command_buffer(pairing.ours) } {
             Ok(()) => pairing.phase = Phase::Ended,
             Err(error) => {
-                tracing::error!(%error, "vk-etc2: ending an ETC2 decode command buffer failed");
+                tracing::error!(%error, "vk-etc2: ending an ETC2 transcode command buffer failed");
                 unsafe { self.forget_one(device, key) };
             }
         }
@@ -576,10 +588,10 @@ impl GpuDecoder {
         }
     }
 
-    pub(super) unsafe fn release(&mut self, device: &ash::Device, release: DecodeRelease) {
+    pub(super) unsafe fn release(&mut self, device: &ash::Device, release: TranscodeRelease) {
         unsafe {
             self.release_slab(device, Placement::Mapped, release.compressed);
-            self.release_slab(device, Placement::Device, release.decoded);
+            self.release_slab(device, Placement::Device, release.transcoded);
         }
         let ours = release.command_buffer;
         let Some(owned) = self.owned.get_mut(&ours.as_raw()) else {
@@ -608,7 +620,7 @@ impl GpuDecoder {
     ) {
         let pool = match placement {
             Placement::Mapped => &mut self.compressed,
-            Placement::Device => &mut self.decoded,
+            Placement::Device => &mut self.transcoded,
         };
         let freed = unsafe { pool.release(device, slab) };
         for buffer in freed {
@@ -616,7 +628,7 @@ impl GpuDecoder {
             let stale: Vec<(u64, u64)> = self
                 .sets
                 .keys()
-                .filter(|(compressed, decoded)| *compressed == raw || *decoded == raw)
+                .filter(|(compressed, transcoded)| *compressed == raw || *transcoded == raw)
                 .copied()
                 .collect();
             for key in stale {
@@ -638,20 +650,22 @@ impl GpuDecoder {
             }
             self.pipeline.destroy(device);
             self.compressed.destroy(device);
-            self.decoded.destroy(device);
+            self.transcoded.destroy(device);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::bc::tests::stored_texels;
     use super::super::super::etc2::tests::noise;
-    use super::super::decode_region;
+    use super::super::tests::{RGBA_AS_BC3, RGB_AS_BC1, RGB_AS_BC7};
+    use super::super::{substitute, transcode_region};
     use super::*;
     use crate::graphics::headless_vulkan::HeadlessGpu;
 
     const COMPRESSED_OFFSET: u64 = 64;
-    const DECODED_OFFSET: u64 = 128;
+    const TRANSCODED_OFFSET: u64 = 128;
 
     fn region(width: u32, height: u32, row_texels: u32, layers: u32) -> vk::BufferImageCopy {
         vk::BufferImageCopy {
@@ -689,68 +703,71 @@ mod tests {
         }
     }
 
-    fn gpu_decoded(
+    fn gpu_transcoded(
         gpu: &HeadlessGpu,
-        pipeline: &DecodePipeline,
-        format: Etc2Format,
+        pipeline: &TranscodePipeline,
+        formats: BlockFormats,
         region: &vk::BufferImageCopy,
         blocks: &[u8],
-        decoded_len: usize,
+        transcoded_len: usize,
     ) -> Vec<u8> {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
         let (src, src_memory) = gpu.host_buffer(COMPRESSED_OFFSET + blocks.len() as u64, usage);
-        let (dst, dst_memory) = gpu.host_buffer(DECODED_OFFSET + decoded_len as u64, usage);
+        let (dst, dst_memory) = gpu.host_buffer(TRANSCODED_OFFSET + transcoded_len as u64, usage);
         write(gpu, src_memory, COMPRESSED_OFFSET, blocks);
         write(
             gpu,
             dst_memory,
             0,
-            &vec![0xA5; DECODED_OFFSET as usize + decoded_len],
+            &vec![0xA5; TRANSCODED_OFFSET as usize + transcoded_len],
         );
-        let decode = Decode::new(format, region, COMPRESSED_OFFSET, DECODED_OFFSET)
+        let transcode = Transcode::new(formats, region, COMPRESSED_OFFSET, TRANSCODED_OFFSET)
             .expect("aligned offsets");
         let set = unsafe { pipeline.descriptor_set(&gpu.device, src, dst) }.expect("descriptors");
         gpu.run(&[], &[], |device, command_buffer| unsafe {
             pipeline.bind(device, command_buffer);
-            pipeline.record(device, command_buffer, set, &decode);
+            pipeline.record(device, command_buffer, set, &transcode);
         });
         unsafe { pipeline.free_set(&gpu.device, set) };
-        let written = gpu.read(dst_memory, DECODED_OFFSET as usize + decoded_len);
+        let written = gpu.read(dst_memory, TRANSCODED_OFFSET as usize + transcoded_len);
         assert!(
-            written[..DECODED_OFFSET as usize]
+            written[..TRANSCODED_OFFSET as usize]
                 .iter()
                 .all(|&byte| byte == 0xA5),
-            "the decoder wrote before its region"
+            "the transcoder wrote before its region"
         );
-        written[DECODED_OFFSET as usize..].to_vec()
+        written[TRANSCODED_OFFSET as usize..].to_vec()
     }
 
     #[test]
-    fn the_gpu_decoder_writes_the_same_texels_as_the_cpu_decoder() {
+    fn the_gpu_transcoder_writes_the_same_blocks_as_the_cpu_transcoder() {
         let Some(gpu) = headless_gpu() else {
             return;
         };
-        let pipeline = unsafe { DecodePipeline::new(&gpu.device, 4) }.expect("decode pipeline");
-        for (format, width, height, row_texels, layers) in [
-            (Etc2Format::Rgb8, 128, 128, 0, 1),
-            (Etc2Format::Rgba8, 128, 128, 0, 1),
-            (Etc2Format::Rgb8, 6, 5, 8, 1),
-            (Etc2Format::Rgba8, 1, 1, 0, 1),
-            (Etc2Format::Rgb8, 13, 7, 20, 2),
-            (Etc2Format::Rgba8, 9, 17, 12, 3),
-            (Etc2Format::Rgba8, 2, 2, 0, 1),
+        let pipeline =
+            unsafe { TranscodePipeline::new(&gpu.device, 4) }.expect("transcode pipeline");
+        for (formats, width, height, row_texels, layers) in [
+            (RGB_AS_BC1, 128, 128, 0, 1),
+            (RGBA_AS_BC3, 128, 128, 0, 1),
+            (RGB_AS_BC7, 128, 128, 0, 1),
+            (RGB_AS_BC1, 6, 5, 8, 1),
+            (RGBA_AS_BC3, 1, 1, 0, 1),
+            (RGB_AS_BC7, 13, 7, 20, 2),
+            (RGBA_AS_BC3, 9, 17, 12, 3),
+            (RGB_AS_BC7, 2, 2, 0, 1),
         ] {
             let region = region(width, height, row_texels, layers);
-            let layout = region_layout(format, &region);
+            let layout = region_layout(formats.etc2, &region);
             let blocks = noise(layout.layer_bytes * layout.layers);
-            let decoded_len = (width * height * 4 * layers) as usize;
-            let mut cpu = vec![0; decoded_len];
-            decode_region(format, &blocks, &region, &mut cpu);
-            let gpu_texels = gpu_decoded(&gpu, &pipeline, format, &region, &blocks, decoded_len);
-            let first_difference = cpu.iter().zip(&gpu_texels).position(|(a, b)| a != b);
+            let transcoded_len = transcoded_bytes(formats, &region);
+            let mut cpu = vec![0; transcoded_len];
+            transcode_region(formats, &blocks, &region, &mut cpu);
+            let gpu_blocks =
+                gpu_transcoded(&gpu, &pipeline, formats, &region, &blocks, transcoded_len);
+            let first_difference = cpu.iter().zip(&gpu_blocks).position(|(a, b)| a != b);
             assert_eq!(
                 first_difference, None,
-                "{format:?} {width}x{height} rows of {row_texels} texels, {layers} layers"
+                "{formats:?} {width}x{height} rows of {row_texels} texels, {layers} layers"
             );
         }
         unsafe { pipeline.destroy(&gpu.device) };
@@ -829,12 +846,13 @@ mod tests {
         }
     }
 
-    fn decoder(gpu: &HeadlessGpu) -> GpuDecoder {
+    fn transcoder(gpu: &HeadlessGpu) -> GpuTranscoder {
         let families = unsafe {
             gpu.instance
                 .get_physical_device_queue_family_properties(gpu.physical_device)
         };
-        unsafe { GpuDecoder::new(&gpu.device, &gpu.memory_properties, &families) }.expect("decoder")
+        unsafe { GpuTranscoder::new(&gpu.device, &gpu.memory_properties, &families) }
+            .expect("transcoder")
     }
 
     fn headless_gpu() -> Option<HeadlessGpu> {
@@ -844,25 +862,25 @@ mod tests {
     }
 
     #[test]
-    fn a_decode_submitted_before_the_engine_upload_fills_the_image_with_the_cpu_texels() {
+    fn a_transcode_submitted_before_the_engine_upload_fills_the_image_with_the_cpu_blocks() {
         let Some(gpu) = headless_gpu() else {
             return;
         };
-        let mut decoder = decoder(&gpu);
+        let mut transcoder = transcoder(&gpu);
         let (width, height) = (37, 21);
-        let format = Etc2Format::Rgba8;
+        let formats = RGBA_AS_BC3;
         let region = region(width, height, 0, 1);
-        let layout = region_layout(format, &region);
+        let layout = region_layout(formats.etc2, &region);
         let blocks = noise(layout.layer_bytes);
-        let texel_bytes = (width * height * 4) as usize;
+        let block_bytes = transcoded_bytes(formats, &region);
         let image = gpu.image(
-            vk::Format::R8G8B8A8_UNORM,
+            vk::Format::BC3_UNORM_BLOCK,
             width,
             height,
             vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC,
         );
         let (readback, readback_memory) =
-            gpu.host_buffer(texel_bytes as u64, vk::BufferUsageFlags::TRANSFER_DST);
+            gpu.host_buffer(block_bytes as u64, vk::BufferUsageFlags::TRANSFER_DST);
         let engine = EngineCommands::begin(&gpu);
         let device = &gpu.device;
         let command_buffer = engine.command_buffer;
@@ -874,10 +892,10 @@ mod tests {
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
         );
         let staged = unsafe {
-            decoder.stage(
+            transcoder.stage(
                 device,
                 &gpu.memory_properties,
-                format,
+                formats,
                 &region,
                 &blocks,
                 engine.recording(&gpu),
@@ -893,7 +911,7 @@ mod tests {
             ..region
         };
         unsafe {
-            wait_for_decodes(device, command_buffer);
+            wait_for_transcodes(device, command_buffer);
             device.cmd_copy_buffer_to_image(
                 command_buffer,
                 staged.buffer,
@@ -921,10 +939,10 @@ mod tests {
                 &[readback_region],
             );
             device.end_command_buffer(command_buffer).expect("end");
-            decoder.end(device, command_buffer);
-            decoder
+            transcoder.end(device, command_buffer);
+            transcoder
                 .submit_before(device, gpu.queue, &[command_buffer])
-                .expect("decode submitted");
+                .expect("transcode submitted");
             let fence = device
                 .create_fence(&vk::FenceCreateInfo::default(), None)
                 .expect("fence");
@@ -941,68 +959,71 @@ mod tests {
                 .expect("engine done");
             device.destroy_fence(fence, None);
         }
-        assert!(decoder.pairings.is_empty(), "the decode was submitted once");
-        let mut cpu = vec![0; texel_bytes];
-        decode_region(format, &blocks, &region, &mut cpu);
-        let uploaded = gpu.read(readback_memory, texel_bytes);
+        assert!(
+            transcoder.pairings.is_empty(),
+            "the transcode was submitted once"
+        );
+        let mut cpu = vec![0; block_bytes];
+        transcode_region(formats, &blocks, &region, &mut cpu);
+        let uploaded = gpu.read(readback_memory, block_bytes);
         assert_eq!(
             cpu.iter().zip(&uploaded).position(|(a, b)| a != b),
             None,
-            "the image holds the CPU decoder's texels"
+            "the image holds the CPU transcoder's blocks"
         );
-        unsafe { decoder.release(device, staged.release) };
+        unsafe { transcoder.release(device, staged.release) };
         assert!(
-            decoder.owned.is_empty(),
-            "the decode command buffer is freed"
+            transcoder.owned.is_empty(),
+            "the transcode command buffer is freed"
         );
         engine.destroy(&gpu);
-        unsafe { decoder.destroy(device) };
+        unsafe { transcoder.destroy(device) };
     }
 
     #[test]
-    fn a_recording_reset_before_submission_is_freed_with_its_texels_and_never_submitted() {
+    fn a_recording_reset_before_submission_is_freed_with_its_blocks_and_never_submitted() {
         let Some(gpu) = headless_gpu() else {
             return;
         };
-        let mut decoder = decoder(&gpu);
+        let mut transcoder = transcoder(&gpu);
         let region = region(8, 8, 0, 1);
-        let blocks = noise(region_layout(Etc2Format::Rgb8, &region).layer_bytes);
+        let blocks = noise(region_layout(RGB_AS_BC1.etc2, &region).layer_bytes);
         let engine = EngineCommands::begin(&gpu);
         let device = &gpu.device;
         let staged = unsafe {
-            decoder.stage(
+            transcoder.stage(
                 device,
                 &gpu.memory_properties,
-                Etc2Format::Rgb8,
+                RGB_AS_BC1,
                 &region,
                 &blocks,
                 engine.recording(&gpu),
             )
         }
         .expect("staged on the GPU");
-        unsafe { decoder.forget(device, &[engine.command_buffer]) };
-        assert!(decoder.pairings.is_empty());
+        unsafe { transcoder.forget(device, &[engine.command_buffer]) };
+        assert!(transcoder.pairings.is_empty());
         assert_eq!(
-            decoder.owned.len(),
+            transcoder.owned.len(),
             1,
-            "its texels still hold the command buffer"
+            "its blocks still hold the command buffer"
         );
         unsafe {
-            decoder
+            transcoder
                 .submit_before(device, gpu.queue, &[engine.command_buffer])
                 .expect("nothing to submit");
-            decoder.release(device, staged.release);
+            transcoder.release(device, staged.release);
         }
-        assert!(decoder.owned.is_empty());
+        assert!(transcoder.owned.is_empty());
         let elsewhere = Recording {
             family: u32::MAX,
             ..engine.recording(&gpu)
         };
         let unsupported = unsafe {
-            decoder.stage(
+            transcoder.stage(
                 device,
                 &gpu.memory_properties,
-                Etc2Format::Rgb8,
+                RGB_AS_BC1,
                 &region,
                 &blocks,
                 elsewhere,
@@ -1013,18 +1034,180 @@ mod tests {
             "a queue family without compute keeps the CPU path"
         );
         engine.destroy(&gpu);
-        unsafe { decoder.destroy(device) };
+        unsafe { transcoder.destroy(device) };
     }
 
     #[test]
-    fn decodes_need_word_aligned_offsets() {
+    fn the_gpu_reads_stored_blocks_as_the_texels_their_encoder_chose() {
+        const SIDE: u32 = 64;
+        const DECODER_ROUNDING_LATITUDE: i32 = 9;
+        let Some(gpu) = headless_gpu() else {
+            return;
+        };
+        let region = region(SIDE, SIDE, 0, 1);
+        let transfers = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
+        for (formats, stored_format, tolerance) in [
+            (
+                RGB_AS_BC1,
+                vk::Format::BC1_RGB_UNORM_BLOCK,
+                DECODER_ROUNDING_LATITUDE,
+            ),
+            (
+                RGBA_AS_BC3,
+                vk::Format::BC3_UNORM_BLOCK,
+                DECODER_ROUNDING_LATITUDE,
+            ),
+            (RGB_AS_BC7, vk::Format::BC7_UNORM_BLOCK, 0),
+        ] {
+            let etc2 = noise(region_layout(formats.etc2, &region).layer_bytes);
+            let mut stored = vec![0; transcoded_bytes(formats, &region)];
+            transcode_region(formats, &etc2, &region, &mut stored);
+            let (upload, upload_memory) =
+                gpu.host_buffer(stored.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC);
+            write(&gpu, upload_memory, 0, &stored);
+            let texel_bytes = (SIDE * SIDE * 4) as usize;
+            let (readback, readback_memory) =
+                gpu.host_buffer(texel_bytes as u64, vk::BufferUsageFlags::TRANSFER_DST);
+            let blocks = gpu.image(stored_format, SIDE, SIDE, transfers);
+            let texels = gpu.image(vk::Format::R8G8B8A8_UNORM, SIDE, SIDE, transfers);
+            let whole = [
+                vk::Offset3D::default(),
+                vk::Offset3D {
+                    x: SIDE as i32,
+                    y: SIDE as i32,
+                    z: 1,
+                },
+            ];
+            let blit = vk::ImageBlit {
+                src_subresource: region.image_subresource,
+                src_offsets: whole,
+                dst_subresource: region.image_subresource,
+                dst_offsets: whole,
+            };
+            gpu.run(&[], &[], |device, command_buffer| unsafe {
+                for image in [blocks, texels] {
+                    layout_barrier(
+                        device,
+                        command_buffer,
+                        image,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    );
+                }
+                device.cmd_copy_buffer_to_image(
+                    command_buffer,
+                    upload,
+                    blocks,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[region],
+                );
+                layout_barrier(
+                    device,
+                    command_buffer,
+                    blocks,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                );
+                device.cmd_blit_image(
+                    command_buffer,
+                    blocks,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    texels,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[blit],
+                    vk::Filter::NEAREST,
+                );
+                layout_barrier(
+                    device,
+                    command_buffer,
+                    texels,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                );
+                device.cmd_copy_image_to_buffer(
+                    command_buffer,
+                    texels,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    readback,
+                    &[region],
+                );
+            });
+            let read = gpu.read(readback_memory, texel_bytes);
+            let blocks_per_row = (SIDE / 4) as usize;
+            let stored_blocks = stored.chunks_exact(formats.bc.block_bytes()).enumerate();
+            for (block, stored_block) in stored_blocks {
+                let chosen = stored_texels(formats.bc, stored_block);
+                let (bx, by) = (block % blocks_per_row, block / blocks_per_row);
+                for (i, chosen) in chosen.iter().enumerate() {
+                    let (x, y) = (bx * 4 + i % 4, by * 4 + i / 4);
+                    let at = (y * SIDE as usize + x) * 4;
+                    let read = &read[at..at + 4];
+                    let off = (0..4)
+                        .map(|c| (i32::from(read[c]) - i32::from(chosen[c])).abs())
+                        .fold(0, i32::max);
+                    assert!(
+                        off <= tolerance,
+                        "{formats:?} texel {x},{y}: the GPU reads {read:?}, not {chosen:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stored_texture_needs_at_most_twice_the_memory_roblox_counts() {
+        let Some(gpu) = headless_gpu() else {
+            return;
+        };
+        let (side, levels) = (2048u32, 12);
+        for (etc2, stored_bytes_per_counted_byte) in [
+            (vk::Format::ETC2_R8G8B8_SRGB_BLOCK, 1),
+            (vk::Format::ETC2_R8G8B8_UNORM_BLOCK, 2),
+            (vk::Format::ETC2_R8G8B8A8_SRGB_BLOCK, 1),
+            (vk::Format::ETC2_R8G8B8A8_UNORM_BLOCK, 1),
+        ] {
+            let (formats, stored) = substitute(etc2).expect("an emulated format");
+            let info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(stored)
+                .extent(vk::Extent3D {
+                    width: side,
+                    height: side,
+                    depth: 1,
+                })
+                .mip_levels(levels)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED);
+            let image = unsafe { gpu.device.create_image(&info, None) }.expect("stored image");
+            let needed = unsafe { gpu.device.get_image_memory_requirements(image) }.size;
+            unsafe { gpu.device.destroy_image(image, None) };
+            let etc2_bytes: u64 = (0..levels)
+                .map(|level| {
+                    let blocks = u64::from((side >> level).max(1).div_ceil(4));
+                    blocks * blocks * formats.etc2.block_bytes() as u64
+                })
+                .sum();
+            let allowed = stored_bytes_per_counted_byte * (etc2_bytes + etc2_bytes / 4);
+            assert!(
+                needed <= allowed,
+                "{etc2:?} is stored in {needed} bytes but Roblox counts {etc2_bytes}"
+            );
+        }
+    }
+
+    #[test]
+    fn transcodes_need_word_aligned_offsets() {
         let region = region(4, 4, 0, 1);
-        assert!(Decode::new(Etc2Format::Rgb8, &region, 2, 0).is_none());
-        assert!(Decode::new(Etc2Format::Rgb8, &region, 0, 6).is_none());
-        let decode = Decode::new(Etc2Format::Rgba8, &region, 64, 128).expect("aligned");
-        assert_eq!(decode.groups, [1, 1, 1]);
-        assert_eq!(decode.region.src_offset, 16);
-        assert_eq!(decode.region.dst_offset, 32);
-        assert_eq!(decode.region.block_words, 4);
+        assert!(Transcode::new(RGB_AS_BC1, &region, 2, 0).is_none());
+        assert!(Transcode::new(RGB_AS_BC1, &region, 0, 6).is_none());
+        let transcode = Transcode::new(RGBA_AS_BC3, &region, 64, 128).expect("aligned");
+        assert_eq!(transcode.groups, [1, 1, 1]);
+        assert_eq!(transcode.region.src_offset, 16);
+        assert_eq!(transcode.region.dst_offset, 32);
+        assert_eq!(transcode.region.etc2_block_words, 4);
     }
 }

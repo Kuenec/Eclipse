@@ -1,0 +1,785 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Etc2Blocks {
+    uint etc2_blocks[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer BcBlocks {
+    uint bc_blocks[];
+};
+
+layout(push_constant) uniform Region {
+    uint src_offset;
+    uint src_layer_stride;
+    uint dst_offset;
+    uint dst_layer_stride;
+    uint src_blocks_per_row;
+    uint blocks_wide;
+    uint blocks_high;
+    uint etc2_block_words;
+    uint bc_format;
+} region;
+
+const uint BC1 = 0u;
+const uint BC3 = 1u;
+const uint BC7 = 2u;
+
+const int MODIFIERS[16] = int[](2, 8, 5, 17, 9, 29, 13, 42, 18, 60, 24, 80, 33, 106, 47, 183);
+
+const int DISTANCES[8] = int[](3, 6, 11, 16, 23, 32, 41, 64);
+
+const int EAC_MODIFIERS[128] = int[](
+    -3, -6, -9, -15, 2, 5, 8, 14,
+    -3, -7, -10, -13, 2, 6, 9, 12,
+    -2, -5, -8, -13, 1, 4, 7, 12,
+    -2, -4, -6, -13, 1, 3, 5, 12,
+    -3, -6, -8, -12, 2, 5, 7, 11,
+    -3, -7, -9, -11, 2, 6, 8, 10,
+    -4, -7, -8, -11, 3, 6, 7, 10,
+    -3, -5, -8, -11, 2, 4, 7, 10,
+    -2, -6, -8, -10, 1, 5, 7, 9,
+    -2, -5, -8, -10, 1, 4, 7, 9,
+    -2, -4, -8, -10, 1, 3, 7, 9,
+    -2, -5, -7, -10, 1, 4, 6, 9,
+    -3, -4, -7, -10, 2, 3, 6, 9,
+    -1, -2, -3, -10, 0, 1, 2, 9,
+    -4, -6, -8, -9, 3, 5, 7, 8,
+    -3, -5, -7, -9, 2, 4, 6, 8
+);
+
+const uint MODE_PALETTE = 0u;
+const uint MODE_PLANAR = 1u;
+
+uint big_endian(uint word) {
+    return (word >> 24) | ((word >> 8) & 0xFF00u) | ((word << 8) & 0xFF0000u) | (word << 24);
+}
+
+uvec2 block_word(uint at) {
+    return uvec2(big_endian(etc2_blocks[at]), big_endian(etc2_blocks[at + 1u]));
+}
+
+uint shifted(uvec2 word, uint shift) {
+    if (shift == 0u) {
+        return word.y;
+    }
+    if (shift < 32u) {
+        return (word.y >> shift) | (word.x << (32u - shift));
+    }
+    return word.x >> (shift - 32u);
+}
+
+uint bits(uvec2 word, uint high, uint count) {
+    return shifted(word, high + 1u - count) & ((1u << count) - 1u);
+}
+
+int extend4(uint v) {
+    return int(v * 17u);
+}
+
+int extend5(uint v) {
+    return int((v << 3) | (v >> 2));
+}
+
+int extend6(uint v) {
+    return int((v << 2) | (v >> 4));
+}
+
+int extend7(uint v) {
+    return int((v << 1) | (v >> 6));
+}
+
+int signed3(uint v) {
+    return v >= 4u ? int(v) - 8 : int(v);
+}
+
+ivec3 shade(ivec3 color, int delta) {
+    return clamp(color + ivec3(delta), ivec3(0), ivec3(255));
+}
+
+uint pixel_index(uvec2 word, uint x, uint y) {
+    uint i = x * 4u + y;
+    return ((word.y >> (15u + i)) & 2u) | ((word.y >> i) & 1u);
+}
+
+struct Colors {
+    uint mode;
+    bool top_bottom;
+    ivec3 palettes[8];
+    ivec3 origin;
+    ivec3 horizontal;
+    ivec3 vertical;
+};
+
+void modifier_palette(inout Colors colors, uint half_index, ivec3 color, uint table) {
+    int small = MODIFIERS[table * 2u];
+    int large = MODIFIERS[table * 2u + 1u];
+    uint base = half_index * 4u;
+    colors.palettes[base] = shade(color, small);
+    colors.palettes[base + 1u] = shade(color, large);
+    colors.palettes[base + 2u] = shade(color, -small);
+    colors.palettes[base + 3u] = shade(color, -large);
+}
+
+void shared_palette(inout Colors colors, ivec3 p0, ivec3 p1, ivec3 p2, ivec3 p3) {
+    for (uint half_index = 0u; half_index < 2u; half_index++) {
+        uint base = half_index * 4u;
+        colors.palettes[base] = p0;
+        colors.palettes[base + 1u] = p1;
+        colors.palettes[base + 2u] = p2;
+        colors.palettes[base + 3u] = p3;
+    }
+}
+
+Colors t_mode(uvec2 word) {
+    Colors colors;
+    colors.mode = MODE_PALETTE;
+    colors.top_bottom = false;
+    ivec3 first = ivec3(
+        extend4((bits(word, 60u, 2u) << 2) | bits(word, 57u, 2u)),
+        extend4(bits(word, 55u, 4u)),
+        extend4(bits(word, 51u, 4u))
+    );
+    ivec3 second = ivec3(
+        extend4(bits(word, 47u, 4u)),
+        extend4(bits(word, 43u, 4u)),
+        extend4(bits(word, 39u, 4u))
+    );
+    int d = DISTANCES[(bits(word, 35u, 2u) << 1) | bits(word, 32u, 1u)];
+    shared_palette(colors, shade(first, 0), shade(second, d), shade(second, 0), shade(second, -d));
+    return colors;
+}
+
+Colors h_mode(uvec2 word) {
+    Colors colors;
+    colors.mode = MODE_PALETTE;
+    colors.top_bottom = false;
+    uvec3 first4 = uvec3(
+        bits(word, 62u, 4u),
+        (bits(word, 58u, 3u) << 1) | bits(word, 52u, 1u),
+        (bits(word, 51u, 1u) << 3) | bits(word, 49u, 3u)
+    );
+    uvec3 second4 = uvec3(bits(word, 46u, 4u), bits(word, 42u, 4u), bits(word, 38u, 4u));
+    uint packed_first = (first4.x << 8) | (first4.y << 4) | first4.z;
+    uint packed_second = (second4.x << 8) | (second4.y << 4) | second4.z;
+    uint order = packed_first >= packed_second ? 1u : 0u;
+    int d = DISTANCES[(bits(word, 34u, 1u) << 2) | (bits(word, 32u, 1u) << 1) | order];
+    ivec3 first = ivec3(extend4(first4.x), extend4(first4.y), extend4(first4.z));
+    ivec3 second = ivec3(extend4(second4.x), extend4(second4.y), extend4(second4.z));
+    shared_palette(colors, shade(first, d), shade(first, -d), shade(second, d), shade(second, -d));
+    return colors;
+}
+
+Colors planar_mode(uvec2 word) {
+    Colors colors;
+    colors.mode = MODE_PLANAR;
+    colors.top_bottom = false;
+    colors.origin = ivec3(
+        extend6(bits(word, 62u, 6u)),
+        extend7((bits(word, 56u, 1u) << 6) | bits(word, 54u, 6u)),
+        extend6((bits(word, 48u, 1u) << 5) | (bits(word, 44u, 2u) << 3) | bits(word, 41u, 3u))
+    );
+    colors.horizontal = ivec3(
+        extend6((bits(word, 38u, 5u) << 1) | bits(word, 32u, 1u)),
+        extend7(bits(word, 31u, 7u)),
+        extend6(bits(word, 24u, 6u))
+    );
+    colors.vertical = ivec3(
+        extend6(bits(word, 18u, 6u)),
+        extend7(bits(word, 12u, 7u)),
+        extend6(bits(word, 5u, 6u))
+    );
+    return colors;
+}
+
+Colors etc2_colors(uvec2 word) {
+    ivec3 first;
+    ivec3 second;
+    if (bits(word, 33u, 1u) == 1u) {
+        uvec3 base = uvec3(bits(word, 63u, 5u), bits(word, 55u, 5u), bits(word, 47u, 5u));
+        ivec3 sum = ivec3(base) + ivec3(
+            signed3(bits(word, 58u, 3u)),
+            signed3(bits(word, 50u, 3u)),
+            signed3(bits(word, 42u, 3u))
+        );
+        if (sum.x < 0 || sum.x > 31) {
+            return t_mode(word);
+        }
+        if (sum.y < 0 || sum.y > 31) {
+            return h_mode(word);
+        }
+        if (sum.z < 0 || sum.z > 31) {
+            return planar_mode(word);
+        }
+        first = ivec3(extend5(base.x), extend5(base.y), extend5(base.z));
+        second = ivec3(extend5(uint(sum.x)), extend5(uint(sum.y)), extend5(uint(sum.z)));
+    } else {
+        first = ivec3(
+            extend4(bits(word, 63u, 4u)),
+            extend4(bits(word, 55u, 4u)),
+            extend4(bits(word, 47u, 4u))
+        );
+        second = ivec3(
+            extend4(bits(word, 59u, 4u)),
+            extend4(bits(word, 51u, 4u)),
+            extend4(bits(word, 43u, 4u))
+        );
+    }
+    Colors colors;
+    colors.mode = MODE_PALETTE;
+    colors.top_bottom = bits(word, 32u, 1u) == 1u;
+    modifier_palette(colors, 0u, first, bits(word, 39u, 3u));
+    modifier_palette(colors, 1u, second, bits(word, 36u, 3u));
+    return colors;
+}
+
+ivec3 texel_color(Colors colors, uvec2 word, uint x, uint y) {
+    if (colors.mode == MODE_PLANAR) {
+        ivec3 sum = int(x) * (colors.horizontal - colors.origin)
+            + int(y) * (colors.vertical - colors.origin)
+            + 4 * colors.origin
+            + ivec3(2);
+        return clamp(sum >> 2, ivec3(0), ivec3(255));
+    }
+    uint half_index = colors.top_bottom ? y / 2u : x / 2u;
+    return colors.palettes[half_index * 4u + pixel_index(word, x, y)];
+}
+
+uint etc2_alpha(uvec2 word, uint x, uint y) {
+    int base = int(bits(word, 63u, 8u));
+    int multiplier = int(bits(word, 55u, 4u));
+    uint table = bits(word, 51u, 4u);
+    uint index = shifted(word, 45u - 3u * (x * 4u + y)) & 7u;
+    return uint(clamp(base + EAC_MODIFIERS[table * 8u + index] * multiplier, 0, 255));
+}
+
+const ivec3 CHANNEL_LEVELS = ivec3(31, 63, 31);
+const int COVARIANCE_LIMIT = 1 << 15;
+const int AXIS_LIMIT = 1 << 10;
+const int AXIS_ITERATIONS = 4;
+const int REFITS = 2;
+const ivec2 ENDPOINT_THIRDS[4] = ivec2[](ivec2(3, 0), ivec2(0, 3), ivec2(2, 1), ivec2(1, 2));
+const uint SWAPPED_ENDPOINTS = 0x55555555u;
+const int NO_ERROR_YET = 0x7FFFFFFF;
+
+int expand_channel(int channel, int level) {
+    return channel == 1 ? (level << 2) | (level >> 4) : (level << 3) | (level >> 2);
+}
+
+ivec3 expand(ivec3 levels) {
+    return ivec3(
+        expand_channel(0, levels.r),
+        expand_channel(1, levels.g),
+        expand_channel(2, levels.b)
+    );
+}
+
+ivec3 quantize(ivec3 color) {
+    return (color * CHANNEL_LEVELS + 127) / 255;
+}
+
+int level_below(int channel, int value) {
+    int level = value * CHANNEL_LEVELS[channel] / 255;
+    if (level < CHANNEL_LEVELS[channel] && expand_channel(channel, level + 1) <= value) {
+        return level + 1;
+    }
+    return level;
+}
+
+int level_above(int channel, int value) {
+    int level = level_below(channel, value);
+    return expand_channel(channel, level) < value ? level + 1 : level;
+}
+
+void widened(ivec3 first_end, ivec3 second_end, out ivec3 first, out ivec3 second) {
+    for (int channel = 0; channel < 3; channel++) {
+        if (first_end[channel] >= second_end[channel]) {
+            first[channel] = level_above(channel, first_end[channel]);
+            second[channel] = level_below(channel, second_end[channel]);
+        } else {
+            first[channel] = level_below(channel, first_end[channel]);
+            second[channel] = level_above(channel, second_end[channel]);
+        }
+    }
+}
+
+struct Selection {
+    uint indices;
+    int error;
+};
+
+Selection select(ivec3 texels[16], ivec3 first, ivec3 second) {
+    ivec3 palette[4];
+    palette[0] = expand(first);
+    palette[1] = expand(second);
+    palette[2] = (2 * palette[0] + palette[1] + 1) / 3;
+    palette[3] = (2 * palette[1] + palette[0] + 1) / 3;
+    Selection selection = Selection(0u, 0);
+    for (uint i = 0u; i < 16u; i++) {
+        uint nearest = 0u;
+        int least = NO_ERROR_YET;
+        for (uint index = 0u; index < 4u; index++) {
+            ivec3 off = texels[i] - palette[index];
+            int error = off.r * off.r + off.g * off.g + off.b * off.b;
+            if (error < least) {
+                least = error;
+                nearest = index;
+            }
+        }
+        selection.indices |= nearest << (2u * i);
+        selection.error += least;
+    }
+    return selection;
+}
+
+ivec3 shrink_below(int limit, ivec3 vector) {
+    ivec3 size = abs(vector);
+    int largest = max(size.x, max(size.y, size.z));
+    while (largest >= limit) {
+        vector >>= 1;
+        largest >>= 1;
+    }
+    return vector;
+}
+
+ivec3 principal_axis(ivec3 centered[16]) {
+    ivec3 covariance[3] = ivec3[](ivec3(0), ivec3(0), ivec3(0));
+    for (uint i = 0u; i < 16u; i++) {
+        ivec3 texel = centered[i];
+        covariance[0] += texel.r * texel;
+        covariance[1] += texel.g * texel;
+        covariance[2] += texel.b * texel;
+    }
+    ivec3 variance = ivec3(covariance[0].r, covariance[1].g, covariance[2].b);
+    int widest_variance = max(variance.r, max(variance.g, variance.b));
+    int shift = 0;
+    while ((widest_variance >> shift) >= COVARIANCE_LIMIT) {
+        shift++;
+    }
+    for (uint row = 0u; row < 3u; row++) {
+        covariance[row] >>= shift;
+    }
+    uint widest = 0u;
+    if (variance.g > variance[widest]) {
+        widest = 1u;
+    }
+    if (variance.b > variance[widest]) {
+        widest = 2u;
+    }
+    ivec3 axis = shrink_below(AXIS_LIMIT, covariance[widest]);
+    for (int iteration = 0; iteration < AXIS_ITERATIONS; iteration++) {
+        ivec3 turned = ivec3(0);
+        for (uint row = 0u; row < 3u; row++) {
+            ivec3 scaled = covariance[row] * axis;
+            turned[row] = scaled.r + scaled.g + scaled.b;
+        }
+        axis = shrink_below(AXIS_LIMIT, turned);
+    }
+    return axis;
+}
+
+void mean_endpoints(ivec3 sum, out ivec3 first, out ivec3 second) {
+    for (int channel = 0; channel < 3; channel++) {
+        int below = level_below(channel, sum[channel] / 16);
+        int above = min(below + 1, CHANNEL_LEVELS[channel]);
+        int least = NO_ERROR_YET;
+        for (int pair = 0; pair < 4; pair++) {
+            int first_level = (pair & 2) != 0 ? above : below;
+            int second_level = (pair & 1) != 0 ? above : below;
+            int blend = (2 * expand_channel(channel, first_level)
+                + expand_channel(channel, second_level) + 1) / 3;
+            int error = abs(16 * blend - sum[channel]);
+            if (error < least) {
+                least = error;
+                first[channel] = first_level;
+                second[channel] = second_level;
+            }
+        }
+    }
+}
+
+struct EndpointWeights {
+    int first;
+    int second;
+    int mixed;
+    ivec3 first_sum;
+    ivec3 second_sum;
+};
+
+void weigh(inout EndpointWeights weights, ivec3 texel, ivec2 thirds) {
+    weights.first += thirds.x * thirds.x;
+    weights.second += thirds.y * thirds.y;
+    weights.mixed += thirds.x * thirds.y;
+    weights.first_sum += thirds.x * texel;
+    weights.second_sum += thirds.y * texel;
+}
+
+bool least_squares_endpoints(EndpointWeights weights, out ivec3 first, out ivec3 second) {
+    int determinant = weights.first * weights.second - weights.mixed * weights.mixed;
+    if (determinant == 0) {
+        return false;
+    }
+    ivec3 first_scaled =
+        3 * (weights.first_sum * weights.second - weights.second_sum * weights.mixed);
+    ivec3 second_scaled =
+        3 * (weights.second_sum * weights.first - weights.first_sum * weights.mixed);
+    first = min((max(first_scaled, ivec3(0)) + determinant / 2) / determinant, ivec3(255));
+    second = min((max(second_scaled, ivec3(0)) + determinant / 2) / determinant, ivec3(255));
+    return true;
+}
+
+bool refit(ivec3 texels[16], uint indices, out ivec3 first, out ivec3 second) {
+    EndpointWeights weights = EndpointWeights(0, 0, 0, ivec3(0), ivec3(0));
+    for (uint i = 0u; i < 16u; i++) {
+        weigh(weights, texels[i], ENDPOINT_THIRDS[(indices >> (2u * i)) & 3u]);
+    }
+    return least_squares_endpoints(weights, first, second);
+}
+
+uint packed(ivec3 levels) {
+    return uint((levels.r << 11) | (levels.g << 5) | levels.b);
+}
+
+uvec2 bc_color_block(ivec3 texels[16]) {
+    ivec3 sum = ivec3(0);
+    for (uint i = 0u; i < 16u; i++) {
+        sum += texels[i];
+    }
+    ivec3 centered[16];
+    for (uint i = 0u; i < 16u; i++) {
+        centered[i] = 16 * texels[i] - sum;
+    }
+    ivec3 axis = principal_axis(centered);
+    int along[16];
+    for (uint i = 0u; i < 16u; i++) {
+        ivec3 scaled = axis * centered[i];
+        along[i] = scaled.r + scaled.g + scaled.b;
+    }
+    uint lowest = 0u;
+    uint highest = 0u;
+    for (uint i = 1u; i < 16u; i++) {
+        if (along[i] < along[lowest]) {
+            lowest = i;
+        }
+        if (along[i] > along[highest]) {
+            highest = i;
+        }
+    }
+    ivec3 first = quantize(texels[highest]);
+    ivec3 second = quantize(texels[lowest]);
+    if (first == second) {
+        mean_endpoints(sum, first, second);
+    }
+    Selection selection = select(texels, first, second);
+    ivec3 wide_first;
+    ivec3 wide_second;
+    widened(texels[highest], texels[lowest], wide_first, wide_second);
+    Selection wide_selection = select(texels, wide_first, wide_second);
+    if (wide_selection.error < selection.error) {
+        first = wide_first;
+        second = wide_second;
+        selection = wide_selection;
+    }
+    for (int pass = 0; pass < REFITS; pass++) {
+        ivec3 refitted_first;
+        ivec3 refitted_second;
+        if (!refit(texels, selection.indices, refitted_first, refitted_second)) {
+            break;
+        }
+        refitted_first = quantize(refitted_first);
+        refitted_second = quantize(refitted_second);
+        Selection reselected = select(texels, refitted_first, refitted_second);
+        if (reselected.error >= selection.error) {
+            break;
+        }
+        first = refitted_first;
+        second = refitted_second;
+        selection = reselected;
+    }
+    uint first_packed = packed(first);
+    uint second_packed = packed(second);
+    uint indices = selection.indices;
+    if (first_packed < second_packed) {
+        uint swapped = first_packed;
+        first_packed = second_packed;
+        second_packed = swapped;
+        indices ^= SWAPPED_ENDPOINTS;
+    }
+    return uvec2(first_packed | (second_packed << 16), indices);
+}
+
+uvec2 bc_alpha_block(uint alphas[16]) {
+    uint highest = 0u;
+    uint lowest = 255u;
+    for (uint i = 0u; i < 16u; i++) {
+        highest = max(highest, alphas[i]);
+        lowest = min(lowest, alphas[i]);
+    }
+    uint range = highest - lowest;
+    uint low_bits = 0u;
+    uint high_bits = 0u;
+    for (uint i = 0u; i < 16u; i++) {
+        uint step = 7u;
+        if (range != 0u) {
+            step = ((alphas[i] - lowest) * 7u + range / 2u) / range;
+        }
+        uint index = step == 7u ? 0u : (step == 0u ? 1u : 8u - step);
+        uint shift = 3u * i;
+        if (shift < 32u) {
+            low_bits |= index << shift;
+            if (shift > 29u) {
+                high_bits |= index >> (32u - shift);
+            }
+        } else {
+            high_bits |= index << (shift - 32u);
+        }
+    }
+    return uvec2(
+        highest | (lowest << 8) | (low_bits << 16),
+        (low_bits >> 16) | (high_bits << 16)
+    );
+}
+
+const uint BC7_MODE = 1u << 3;
+const uint BC7_MODE_BITS = 4u;
+const uint BC7_SHAPE_BITS = 6u;
+const uint BC7_LEVEL_BITS = 7u;
+const int BC7_HIGHEST_LEVEL = 127;
+const uint BC7_HIGHEST_INDEX = 3u;
+const int BC7_INDEX_WEIGHTS[4] = int[](0, 21, 43, 64);
+const uint BC7_ANCHORS[2] = uint[](0u, 15u);
+const uint BLOCK_TEXELS = 0xFFFFu;
+const uint LEFT_AND_RIGHT = 0u;
+const uint LEFT_HALF = 0x3333u;
+const uint TOP_AND_BOTTOM = 13u;
+const uint TOP_HALF = 0x00FFu;
+
+struct Bc7Endpoint {
+    ivec3 levels;
+    int parity;
+};
+
+struct Bc7Fit {
+    Bc7Endpoint first;
+    Bc7Endpoint second;
+    uint indices;
+    int error;
+};
+
+bool member(uint subset, uint i) {
+    return ((subset >> i) & 1u) == 1u;
+}
+
+int squared_distance(ivec3 a, ivec3 b) {
+    ivec3 off = a - b;
+    return off.r * off.r + off.g * off.g + off.b * off.b;
+}
+
+Bc7Endpoint bc7_endpoint(ivec3 color, int parity) {
+    return Bc7Endpoint(min((color - parity + 1) >> 1, ivec3(BC7_HIGHEST_LEVEL)), parity);
+}
+
+ivec3 bc7_color(Bc7Endpoint endpoint) {
+    return 2 * endpoint.levels + endpoint.parity;
+}
+
+Bc7Endpoint bc7_nearest(ivec3 color) {
+    Bc7Endpoint even = bc7_endpoint(color, 0);
+    Bc7Endpoint odd = bc7_endpoint(color, 1);
+    if (squared_distance(bc7_color(odd), color) < squared_distance(bc7_color(even), color)) {
+        return odd;
+    }
+    return even;
+}
+
+Bc7Fit bc7_select(ivec3 texels[16], uint subset, Bc7Endpoint first, Bc7Endpoint second) {
+    ivec3 first_color = bc7_color(first);
+    ivec3 second_color = bc7_color(second);
+    ivec3 palette[4];
+    for (uint index = 0u; index < 4u; index++) {
+        int weight = BC7_INDEX_WEIGHTS[index];
+        palette[index] = ((64 - weight) * first_color + weight * second_color + 32) >> 6;
+    }
+    Bc7Fit fit = Bc7Fit(first, second, 0u, 0);
+    for (uint i = 0u; i < 16u; i++) {
+        if (!member(subset, i)) {
+            continue;
+        }
+        uint nearest = 0u;
+        int least = NO_ERROR_YET;
+        for (uint index = 0u; index < 4u; index++) {
+            int error = squared_distance(texels[i], palette[index]);
+            if (error < least) {
+                least = error;
+                nearest = index;
+            }
+        }
+        fit.indices |= nearest << (2u * i);
+        fit.error += least;
+    }
+    return fit;
+}
+
+Bc7Fit bc7_fit(ivec3 texels[16], uint subset) {
+    int count = bitCount(subset);
+    ivec3 sum = ivec3(0);
+    for (uint i = 0u; i < 16u; i++) {
+        if (member(subset, i)) {
+            sum += texels[i];
+        }
+    }
+    ivec3 centered[16];
+    int along[16];
+    for (uint i = 0u; i < 16u; i++) {
+        centered[i] = member(subset, i) ? count * texels[i] - sum : ivec3(0);
+    }
+    ivec3 axis = principal_axis(centered);
+    for (uint i = 0u; i < 16u; i++) {
+        ivec3 scaled = axis * centered[i];
+        along[i] = scaled.r + scaled.g + scaled.b;
+    }
+    uint lowest = uint(findLSB(subset));
+    uint highest = lowest;
+    for (uint i = 0u; i < 16u; i++) {
+        if (!member(subset, i)) {
+            continue;
+        }
+        if (along[i] < along[lowest]) {
+            lowest = i;
+        }
+        if (along[i] > along[highest]) {
+            highest = i;
+        }
+    }
+    Bc7Fit best =
+        bc7_select(texels, subset, bc7_nearest(texels[lowest]), bc7_nearest(texels[highest]));
+    for (int pass = 0; pass < REFITS; pass++) {
+        EndpointWeights weights = EndpointWeights(0, 0, 0, ivec3(0), ivec3(0));
+        for (uint i = 0u; i < 16u; i++) {
+            if (member(subset, i)) {
+                int toward_second = int((best.indices >> (2u * i)) & 3u);
+                weigh(weights, texels[i], ivec2(3 - toward_second, toward_second));
+            }
+        }
+        ivec3 first_end;
+        ivec3 second_end;
+        if (!least_squares_endpoints(weights, first_end, second_end)) {
+            break;
+        }
+        Bc7Fit refitted =
+            bc7_select(texels, subset, bc7_nearest(first_end), bc7_nearest(second_end));
+        if (refitted.error >= best.error) {
+            break;
+        }
+        best = refitted;
+    }
+    return best;
+}
+
+Bc7Fit bc7_anchored(Bc7Fit fit, uint subset, uint anchor) {
+    if (((fit.indices >> (2u * anchor)) & 3u) > BC7_HIGHEST_INDEX / 2u) {
+        Bc7Endpoint swapped = fit.first;
+        fit.first = fit.second;
+        fit.second = swapped;
+        for (uint i = 0u; i < 16u; i++) {
+            if (member(subset, i)) {
+                fit.indices ^= BC7_HIGHEST_INDEX << (2u * i);
+            }
+        }
+    }
+    return fit;
+}
+
+void put(inout uvec4 block, inout uint used, uint value, uint count) {
+    uint word = used >> 5u;
+    uint shift = used & 31u;
+    block[word] |= value << shift;
+    if (shift + count > 32u) {
+        block[word + 1u] |= value >> (32u - shift);
+    }
+    used += count;
+}
+
+uvec4 bc7_packed(uint shape, uint first_subset, Bc7Fit first, Bc7Fit second) {
+    uint second_subset = first_subset ^ BLOCK_TEXELS;
+    Bc7Fit fits[2];
+    fits[0] = bc7_anchored(first, first_subset, BC7_ANCHORS[0]);
+    fits[1] = bc7_anchored(second, second_subset, BC7_ANCHORS[1]);
+    uvec4 block = uvec4(0u);
+    uint used = 0u;
+    put(block, used, BC7_MODE, BC7_MODE_BITS);
+    put(block, used, shape, BC7_SHAPE_BITS);
+    for (uint channel = 0u; channel < 3u; channel++) {
+        for (uint subset = 0u; subset < 2u; subset++) {
+            put(block, used, uint(fits[subset].first.levels[channel]), BC7_LEVEL_BITS);
+            put(block, used, uint(fits[subset].second.levels[channel]), BC7_LEVEL_BITS);
+        }
+    }
+    for (uint subset = 0u; subset < 2u; subset++) {
+        put(block, used, uint(fits[subset].first.parity), 1u);
+        put(block, used, uint(fits[subset].second.parity), 1u);
+    }
+    for (uint i = 0u; i < 16u; i++) {
+        uint subset = (second_subset >> i) & 1u;
+        uint index = (fits[subset].indices >> (2u * i)) & 3u;
+        put(block, used, index, i == BC7_ANCHORS[0] || i == BC7_ANCHORS[1] ? 1u : 2u);
+    }
+    return block;
+}
+
+uvec4 bc7_block(ivec3 texels[16]) {
+    Bc7Fit left = bc7_fit(texels, LEFT_HALF);
+    Bc7Fit right = bc7_fit(texels, LEFT_HALF ^ BLOCK_TEXELS);
+    Bc7Fit top = bc7_fit(texels, TOP_HALF);
+    Bc7Fit bottom = bc7_fit(texels, TOP_HALF ^ BLOCK_TEXELS);
+    if (top.error + bottom.error < left.error + right.error) {
+        return bc7_packed(TOP_AND_BOTTOM, TOP_HALF, top, bottom);
+    }
+    return bc7_packed(LEFT_AND_RIGHT, LEFT_HALF, left, right);
+}
+
+void main() {
+    uint bx = gl_GlobalInvocationID.x;
+    uint by = gl_GlobalInvocationID.y;
+    uint layer = gl_GlobalInvocationID.z;
+    if (bx >= region.blocks_wide || by >= region.blocks_high) {
+        return;
+    }
+    uint bc_block_words = region.bc_format == BC1 ? 2u : 4u;
+    uint src = region.src_offset + layer * region.src_layer_stride
+        + (by * region.src_blocks_per_row + bx) * region.etc2_block_words;
+    uint dst = region.dst_offset + layer * region.dst_layer_stride
+        + (by * region.blocks_wide + bx) * bc_block_words;
+    bool has_alpha = region.etc2_block_words == 4u;
+    uvec2 color_word = block_word(has_alpha ? src + 2u : src);
+    Colors colors = etc2_colors(color_word);
+    ivec3 texels[16];
+    for (uint y = 0u; y < 4u; y++) {
+        for (uint x = 0u; x < 4u; x++) {
+            texels[y * 4u + x] = texel_color(colors, color_word, x, y);
+        }
+    }
+    if (region.bc_format == BC7) {
+        uvec4 block = bc7_block(texels);
+        for (uint word = 0u; word < 4u; word++) {
+            bc_blocks[dst + word] = block[word];
+        }
+        return;
+    }
+    if (region.bc_format == BC3) {
+        uint alphas[16];
+        for (uint y = 0u; y < 4u; y++) {
+            for (uint x = 0u; x < 4u; x++) {
+                alphas[y * 4u + x] = has_alpha ? etc2_alpha(block_word(src), x, y) : 255u;
+            }
+        }
+        uvec2 alpha_block = bc_alpha_block(alphas);
+        bc_blocks[dst] = alpha_block.x;
+        bc_blocks[dst + 1u] = alpha_block.y;
+        dst += 2u;
+    }
+    uvec2 color_block = bc_color_block(texels);
+    bc_blocks[dst] = color_block.x;
+    bc_blocks[dst + 1u] = color_block.y;
+}

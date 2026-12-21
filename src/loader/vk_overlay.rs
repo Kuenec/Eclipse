@@ -419,7 +419,7 @@ unsafe extern "system" fn eclipse_vk_create_device(
     if let Some(info) = unsafe { p_create_info.as_ref() } {
         if let Some(features) = unsafe { info.p_enabled_features.as_ref() } {
             host_features = *features;
-            super::vk_etc2::strip_from_enabled_features(&mut host_features);
+            super::vk_etc2::enable_stored_formats(physical_device, &mut host_features);
             host_info = *info;
             host_info.p_enabled_features = &host_features;
             p_create_info = &host_info;
