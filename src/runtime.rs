@@ -151,7 +151,7 @@ fn art_feature_string<const N: usize>(features: [(&str, bool); N]) -> String {
     out
 }
 
-const SEPARATELY_MAPPED_ALLOCATION_BYTES: libc::c_int = 1024 * 1024;
+const SEPARATELY_MAPPED_ALLOCATION_BYTES: libc::c_int = 128 * 1024;
 
 pub fn map_large_allocations_separately() -> Result<(), RuntimeError> {
     match unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, SEPARATELY_MAPPED_ALLOCATION_BYTES) } {
