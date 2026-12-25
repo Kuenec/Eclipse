@@ -1,3 +1,5 @@
+use super::bc::BcFormat;
+
 const MODIFIERS: [[i32; 2]; 8] = [
     [2, 8],
     [5, 17],
@@ -32,7 +34,7 @@ const EAC_MODIFIERS: [[i32; 8]; 16] = [
 
 const OPAQUE: u8 = 255;
 
-type Texel = [u8; 4];
+pub(crate) type Texel = [u8; 4];
 type BlockTexels = [[Texel; 4]; 4];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -267,33 +269,17 @@ fn decode_block(format: Etc2Format, block: &[u8]) -> BlockTexels {
     }
 }
 
-pub(crate) fn decode(
-    format: Etc2Format,
-    src: &[u8],
-    blocks_per_row: usize,
-    width: u32,
-    height: u32,
-    dst: &mut [u8],
-) {
-    let (width, height) = (width as usize, height as usize);
-    if width == 0 || blocks_per_row == 0 {
-        return;
-    }
-    let block_bytes = format.block_bytes();
-    let row_bytes = width * 4;
-    let block_rows = src
-        .chunks(blocks_per_row * block_bytes)
-        .take(height.div_ceil(4));
-
-    for (block_row, band) in block_rows.zip(dst.chunks_mut(4 * row_bytes)) {
-        let blocks = block_row.chunks_exact(block_bytes).take(width.div_ceil(4));
-        for (bx, block) in blocks.enumerate() {
-            let texels = decode_block(format, block);
-            let columns = bx * 16..(bx * 16 + 16).min(row_bytes);
-            for (row, texels) in band.chunks_exact_mut(row_bytes).zip(&texels) {
-                row[columns.clone()].copy_from_slice(&texels.as_flattened()[..columns.len()]);
-            }
-        }
+pub(crate) fn transcode(etc2: Etc2Format, bc: BcFormat, etc2_blocks: &[u8], bc_blocks: &mut [u8]) {
+    let blocks = etc2_blocks
+        .chunks_exact(etc2.block_bytes())
+        .zip(bc_blocks.chunks_exact_mut(bc.block_bytes()));
+    for (etc2_block, bc_block) in blocks {
+        let texels = decode_block(etc2, etc2_block);
+        let texels: &[Texel; 16] = texels
+            .as_flattened()
+            .try_into()
+            .expect("sixteen texels in a block");
+        bc.encode(texels, bc_block);
     }
 }
 
@@ -408,59 +394,74 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn decode_writes_rgba_rows_and_clips_partial_blocks() {
-        let block = (0xF0u64 << 56).to_be_bytes();
-        let src: Vec<u8> = block.iter().copied().cycle().take(8 * 4).collect();
-        let mut dst = vec![0u8; 6 * 5 * 4];
-        decode(Etc2Format::Rgb8, &src, 2, 6, 5, &mut dst);
-        assert_eq!(&dst[..4], &[255, 2, 2, 255]);
-        let right_half = (4 * 6 + 2) * 4;
-        assert_eq!(&dst[right_half..right_half + 4], &[2, 2, 2, 255]);
-        let last = (4 * 6 + 5) * 4;
-        assert_eq!(&dst[last..last + 4], &[255, 2, 2, 255]);
-    }
-
-    #[test]
-    fn decode_skips_padding_blocks_at_the_end_of_each_row() {
-        let red = (0xF0u64 << 56).to_be_bytes();
-        let blue = (0x0Fu64 << 40).to_be_bytes();
-        let src: Vec<u8> = [red, blue, blue, blue, blue, blue].concat();
-        let mut dst = vec![0u8; 4 * 8 * 4];
-        decode(Etc2Format::Rgb8, &src, 3, 4, 8, &mut dst);
-        assert_eq!(&dst[..4], &[255, 2, 2, 255]);
-        let second_row = 4 * 4 * 4;
-        assert_eq!(&dst[second_row..second_row + 4], &[2, 2, 2, 255]);
-    }
-
-    #[test]
-    fn decode_fills_alpha_from_the_eac_half() {
+    fn an_rgba_block_takes_its_alpha_from_the_eac_half() {
         let mut block = [0u8; 16];
         block[..8].copy_from_slice(&(0x40u64 << 56).to_be_bytes());
-        let mut dst = vec![0u8; 4 * 4 * 4];
-        decode(Etc2Format::Rgba8, &block, 1, 4, 4, &mut dst);
-        assert!(dst.chunks(4).all(|px| px[3] == 0x40));
+        let texels = decode_block(Etc2Format::Rgba8, &block);
+        assert!(texels.as_flattened().iter().all(|texel| texel[3] == 0x40));
     }
 
     #[test]
     fn noise_in_every_block_mode_decodes_to_the_reference_texels() {
         for (format, texels) in [
-            (Etc2Format::Rgb8, 0x3C16_E939_170F_F0CC),
-            (Etc2Format::Rgba8, 0x6C6B_5F3D_B2DC_67F0),
+            (Etc2Format::Rgb8, 0xBB0E_0D15_0206_2830),
+            (Etc2Format::Rgba8, 0xB4DF_33C2_EB29_4540),
         ] {
-            let src = noise(32 * 32 * format.block_bytes());
-            let mut dst = vec![0u8; 128 * 128 * 4];
-            decode(format, &src, 32, 128, 128, &mut dst);
-            assert_eq!(fnv1a(&dst), texels, "{format:?}");
+            let decoded: Vec<u8> = noise(32 * 32 * format.block_bytes())
+                .chunks_exact(format.block_bytes())
+                .flat_map(|block| decode_block(format, block))
+                .flatten()
+                .flatten()
+                .collect();
+            assert_eq!(fnv1a(&decoded), texels, "{format:?}");
         }
     }
 
     #[test]
-    fn an_image_without_texels_or_blocks_decodes_nothing() {
-        let block = (0xF0u64 << 56).to_be_bytes();
-        let mut dst = [7u8; 16];
-        decode(Etc2Format::Rgb8, &block, 1, 0, 4, &mut dst);
-        decode(Etc2Format::Rgb8, &block, 0, 4, 4, &mut dst);
-        assert_eq!(dst, [7u8; 16]);
+    fn a_color_block_is_stored_as_one_bc_color_block() {
+        let etc2 = (0xF0u64 << 56).to_be_bytes();
+        let mut stored = [0u8; 8];
+        transcode(Etc2Format::Rgb8, BcFormat::Bc1, &etc2, &mut stored);
+        let red = 31u16 << 11;
+        assert_eq!(stored[..2], red.to_le_bytes());
+        assert_eq!(stored[2..4], [0, 0]);
+        assert_eq!(stored[4..], [0b0101_0000; 4]);
+    }
+
+    #[test]
+    fn an_alpha_block_is_stored_ahead_of_its_color_block() {
+        let mut etc2 = [0u8; 16];
+        etc2[..8].copy_from_slice(&(0x40u64 << 56).to_be_bytes());
+        etc2[8..].copy_from_slice(&(0xF0u64 << 56).to_be_bytes());
+        let mut stored = [0u8; 16];
+        transcode(Etc2Format::Rgba8, BcFormat::Bc3, &etc2, &mut stored);
+        assert_eq!(stored[..8], [0x40, 0x40, 0, 0, 0, 0, 0, 0]);
+        let mut color = [0u8; 8];
+        transcode(Etc2Format::Rgb8, BcFormat::Bc1, &etc2[8..], &mut color);
+        assert_eq!(stored[8..], color);
+    }
+
+    #[test]
+    fn transcoding_stops_at_the_last_whole_block_of_either_side() {
+        let etc2: Vec<u8> = (0xF0u64 << 56).to_be_bytes().repeat(3);
+        let mut stored = [7u8; 20];
+        transcode(Etc2Format::Rgb8, BcFormat::Bc1, &etc2, &mut stored);
+        assert_eq!(stored[..8], stored[8..16]);
+        assert_eq!(stored[16..], [7; 4]);
+    }
+
+    #[test]
+    fn noise_in_every_block_mode_transcodes_to_the_reference_blocks() {
+        for (format, bc, blocks) in [
+            (Etc2Format::Rgb8, BcFormat::Bc1, 0x9FD2_E48A_B86B_D4D7),
+            (Etc2Format::Rgba8, BcFormat::Bc3, 0x2983_DBEE_A359_8674),
+            (Etc2Format::Rgb8, BcFormat::Bc7, 0x6E6C_0203_9566_3FC6),
+        ] {
+            let etc2 = noise(32 * 32 * format.block_bytes());
+            let mut stored = vec![0u8; 32 * 32 * bc.block_bytes()];
+            transcode(format, bc, &etc2, &mut stored);
+            assert_eq!(fnv1a(&stored), blocks, "{format:?} as {bc:?}");
+        }
     }
 
     #[test]

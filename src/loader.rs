@@ -1,6 +1,8 @@
 use eclipse_config::audio::Direction;
 
 pub mod aaudio;
+pub(crate) mod bc;
+mod bc7;
 pub mod bionic_env;
 pub mod bionic_locale;
 pub mod bionic_pthread;

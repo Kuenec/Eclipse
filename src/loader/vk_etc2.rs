@@ -1,3 +1,4 @@
+use super::bc::BcFormat;
 use super::etc2::{self, Etc2Format};
 
 mod gpu;
@@ -19,6 +20,7 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
+static SUBSTITUTING: AtomicBool = AtomicBool::new(false);
 static HOST_GET_FEATURES: AtomicU64 = AtomicU64::new(0);
 static HOST_GET_FORMAT_PROPERTIES: AtomicU64 = AtomicU64::new(0);
 static HOST_GET_IMAGE_FORMAT_PROPERTIES: AtomicU64 = AtomicU64::new(0);
@@ -44,11 +46,11 @@ static HOST_QUEUE_SUBMIT2: AtomicU64 = AtomicU64::new(0);
 static HOST_QUEUE_SUBMIT2_KHR: AtomicU64 = AtomicU64::new(0);
 
 const SLAB_BYTES: u64 = 16 * 1024 * 1024;
-const PREPARED_TEXEL_SLABS: usize = 4;
+const PREPARED_CPU_SLABS: usize = 4;
 const IDLE_SLAB_KEEP_BYTES: u64 = 256 * 1024 * 1024;
 const REGION_ALIGN_BYTES: u64 = 64;
-const MAX_DECODE_THREADS: usize = 4;
-const BLOCKS_PER_DECODE_TASK: usize = 4096;
+const MAX_TRANSCODE_THREADS: usize = 4;
+const BLOCKS_PER_TRANSCODE_TASK: usize = 4096;
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -235,19 +237,25 @@ impl SlabPool {
 #[derive(Default)]
 struct UploadTotals {
     calls: u64,
-    texel_bytes: u64,
+    block_bytes: u64,
     time: Duration,
     longest: Duration,
     gpu_regions: u64,
 }
 
 impl UploadTotals {
-    fn record(&mut self, texel_bytes: u64, elapsed: Duration) {
+    fn record(&mut self, block_bytes: u64, elapsed: Duration) {
         self.calls += 1;
-        self.texel_bytes += texel_bytes;
+        self.block_bytes += block_bytes;
         self.time += elapsed;
         self.longest = self.longest.max(elapsed);
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlockFormats {
+    etc2: Etc2Format,
+    bc: BcFormat,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,10 +266,10 @@ struct CommandBufferOrigin {
 
 #[derive(Default)]
 struct Tracking {
-    images: HashMap<u64, Etc2Format>,
+    images: HashMap<u64, BlockFormats>,
     buffer_memory: HashMap<u64, (u64, u64)>,
     mappings: HashMap<u64, (usize, u64)>,
-    decoded: HashMap<u64, Vec<Release>>,
+    transcoded: HashMap<u64, Vec<Release>>,
     command_pools: HashMap<u64, u32>,
     command_buffers: HashMap<u64, CommandBufferOrigin>,
 }
@@ -298,8 +306,8 @@ impl Tracking {
 }
 
 enum Release {
-    Texels(vk::Buffer),
-    Decode(gpu::DecodeRelease),
+    CpuBlocks(vk::Buffer),
+    GpuBlocks(gpu::TranscodeRelease),
 }
 
 struct StagedCopy {
@@ -311,25 +319,25 @@ struct StagedCopy {
 struct Host {
     device: ash::Device,
     memory: vk::PhysicalDeviceMemoryProperties,
-    texels: SlabPool,
-    gpu: Option<gpu::GpuDecoder>,
+    cpu_blocks: SlabPool,
+    gpu: Option<gpu::GpuTranscoder>,
     uploads: UploadTotals,
 }
 
 impl Host {
     unsafe fn stage(
         &mut self,
-        format: Etc2Format,
+        formats: BlockFormats,
         region: &vk::BufferImageCopy,
         source: &[u8],
         recording: Option<gpu::Recording>,
     ) -> Option<StagedCopy> {
-        if let (Some(decoder), Some(recording)) = (self.gpu.as_mut(), recording) {
+        if let (Some(transcoder), Some(recording)) = (self.gpu.as_mut(), recording) {
             let staged = unsafe {
-                decoder.stage(
+                transcoder.stage(
                     &self.device,
                     &self.memory,
-                    format,
+                    formats,
                     region,
                     source,
                     recording,
@@ -340,34 +348,37 @@ impl Host {
                 return Some(StagedCopy {
                     buffer: staged.buffer,
                     offset: staged.offset,
-                    release: Release::Decode(staged.release),
+                    release: Release::GpuBlocks(staged.release),
                 });
             }
         }
-        let len = decoded_bytes(format, region);
-        let staged = unsafe { self.texels.stage(&self.device, &self.memory, len as u64)? };
+        let len = transcoded_bytes(formats, region);
+        let staged = unsafe {
+            self.cpu_blocks
+                .stage(&self.device, &self.memory, len as u64)?
+        };
         let Some(mapped) = staged.mapped else {
-            unsafe { self.texels.release(&self.device, staged.slab) };
+            unsafe { self.cpu_blocks.release(&self.device, staged.slab) };
             return None;
         };
         let staging = unsafe { std::slice::from_raw_parts_mut(mapped as *mut u8, len) };
-        decode_region(format, source, region, staging);
+        transcode_region(formats, source, region, staging);
         Some(StagedCopy {
             buffer: staged.slab,
             offset: staged.offset,
-            release: Release::Texels(staged.slab),
+            release: Release::CpuBlocks(staged.slab),
         })
     }
 
     unsafe fn release(&mut self, releases: Vec<Release>) {
         for release in releases {
             match release {
-                Release::Texels(buffer) => {
-                    unsafe { self.texels.release(&self.device, buffer) };
+                Release::CpuBlocks(buffer) => {
+                    unsafe { self.cpu_blocks.release(&self.device, buffer) };
                 }
-                Release::Decode(release) => {
-                    if let Some(decoder) = self.gpu.as_mut() {
-                        unsafe { decoder.release(&self.device, release) };
+                Release::GpuBlocks(release) => {
+                    if let Some(transcoder) = self.gpu.as_mut() {
+                        unsafe { transcoder.release(&self.device, release) };
                     }
                 }
             }
@@ -375,11 +386,11 @@ impl Host {
     }
 
     fn staging_bytes(&self) -> u64 {
-        self.texels.capacity() + self.gpu.as_ref().map_or(0, gpu::GpuDecoder::host_bytes)
+        self.cpu_blocks.capacity() + self.gpu.as_ref().map_or(0, gpu::GpuTranscoder::host_bytes)
     }
 
     fn slabs_added(&self) -> u64 {
-        self.texels.added + self.gpu.as_ref().map_or(0, gpu::GpuDecoder::slabs_added)
+        self.cpu_blocks.added + self.gpu.as_ref().map_or(0, gpu::GpuTranscoder::slabs_added)
     }
 }
 
@@ -391,15 +402,15 @@ fn with_tracking<R>(f: impl FnOnce(&mut Tracking) -> R) -> Option<R> {
     Some(f(guard.get_or_insert_with(Tracking::default)))
 }
 
-fn with_decoder(f: impl FnOnce(&mut gpu::GpuDecoder, &ash::Device)) {
+fn with_transcoder(f: impl FnOnce(&mut gpu::GpuTranscoder, &ash::Device)) {
     let Ok(mut host) = HOST.lock() else { return };
     if let Some(Host {
-        gpu: Some(decoder),
+        gpu: Some(transcoder),
         device,
         ..
     }) = host.as_mut()
     {
-        f(decoder, device);
+        f(transcoder, device);
     }
 }
 
@@ -407,7 +418,7 @@ fn forget_recordings(command_buffers: &[vk::CommandBuffer]) {
     if command_buffers.is_empty() || !gpu::any_unsubmitted() {
         return;
     }
-    with_decoder(|decoder, device| unsafe { decoder.forget(device, command_buffers) });
+    with_transcoder(|transcoder, device| unsafe { transcoder.forget(device, command_buffers) });
 }
 
 fn store(slot: &AtomicU64, host: vk::PFN_vkVoidFunction) -> bool {
@@ -541,9 +552,29 @@ pub(crate) fn intercept(
     }
 }
 
-pub(crate) fn strip_from_enabled_features(features: &mut vk::PhysicalDeviceFeatures) {
-    if enabled() {
+fn needs_emulation(features: &vk::PhysicalDeviceFeatures) -> bool {
+    features.texture_compression_etc2 == vk::FALSE && features.texture_compression_bc == vk::TRUE
+}
+
+fn emulated(physical_device: vk::PhysicalDevice) -> bool {
+    if !enabled() {
+        return false;
+    }
+    let Some(host) = load::<vk::PFN_vkGetPhysicalDeviceFeatures>(&HOST_GET_FEATURES) else {
+        return false;
+    };
+    let mut features = vk::PhysicalDeviceFeatures::default();
+    unsafe { host(physical_device, &mut features) };
+    needs_emulation(&features)
+}
+
+pub(crate) fn enable_stored_formats(
+    physical_device: vk::PhysicalDevice,
+    features: &mut vk::PhysicalDeviceFeatures,
+) {
+    if emulated(physical_device) {
         features.texture_compression_etc2 = vk::FALSE;
+        features.texture_compression_bc = vk::TRUE;
     }
 }
 
@@ -552,9 +583,10 @@ pub(crate) fn device_created(
     physical_device: vk::PhysicalDevice,
     device: vk::Device,
 ) {
-    if !enabled() {
+    if !emulated(physical_device) {
         return;
     }
+    SUBSTITUTING.store(true, Ordering::Relaxed);
     let Some(entry) = super::vulkan_wsi::host_entry() else {
         tracing::warn!("vk-etc2: no host Vulkan entry; ETC2 uploads will be skipped");
         return;
@@ -592,32 +624,32 @@ pub(crate) fn device_created(
     let memory = unsafe { instance.get_physical_device_memory_properties(physical_device) };
     let families = unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
     let device = unsafe { ash::Device::load(instance.fp_v1_0(), device) };
-    let gpu = match unsafe { gpu::GpuDecoder::new(&device, &memory, &families) } {
-        Ok(decoder) => {
-            tracing::info!("vk-etc2: ETC2 textures are decoded on the GPU");
-            Some(decoder)
+    let gpu = match unsafe { gpu::GpuTranscoder::new(&device, &memory, &families) } {
+        Ok(transcoder) => {
+            tracing::info!("vk-etc2: ETC2 textures are transcoded on the GPU");
+            Some(transcoder)
         }
         Err(error) => {
             tracing::warn!(
                 %error,
-                "vk-etc2: the GPU decoder could not be built, so ETC2 textures are decoded on \
+                "vk-etc2: the GPU transcoder could not be built, so ETC2 textures are transcoded on \
                  the CPU"
             );
             None
         }
     };
-    let mut texels = SlabPool::new(
+    let mut cpu_blocks = SlabPool::new(
         Placement::Mapped,
         vk::BufferUsageFlags::TRANSFER_SRC,
         IDLE_SLAB_KEEP_BYTES,
     );
     if gpu.is_none() {
-        unsafe { texels.prepare(&device, &memory, PREPARED_TEXEL_SLABS) };
+        unsafe { cpu_blocks.prepare(&device, &memory, PREPARED_CPU_SLABS) };
     }
     let host = Host {
         device,
         memory,
-        texels,
+        cpu_blocks,
         gpu,
         uploads: UploadTotals::default(),
     };
@@ -627,6 +659,7 @@ pub(crate) fn device_created(
 }
 
 pub(crate) fn device_destroyed() {
+    SUBSTITUTING.store(false, Ordering::Relaxed);
     with_tracking(std::mem::take);
     let Ok(mut host) = HOST.lock() else { return };
     let Some(mut host) = host.take() else { return };
@@ -634,20 +667,24 @@ pub(crate) fn device_destroyed() {
     if uploads.calls > 0 {
         tracing::info!(
             uploads = uploads.calls,
-            decoded_mib = uploads.texel_bytes / BYTES_PER_MIB,
+            transcoded_mib = uploads.block_bytes / BYTES_PER_MIB,
             total_ms = uploads.time.as_millis() as u64,
             longest_us = uploads.longest.as_micros() as u64,
             staging_mib = host.staging_bytes() / BYTES_PER_MIB,
             slabs_added = host.slabs_added(),
             gpu_regions = uploads.gpu_regions,
-            device_mib = host.gpu.as_ref().map_or(0, gpu::GpuDecoder::device_bytes) / BYTES_PER_MIB,
+            device_mib = host
+                .gpu
+                .as_ref()
+                .map_or(0, gpu::GpuTranscoder::device_bytes)
+                / BYTES_PER_MIB,
             "vk-etc2: ETC2 uploads on the Vulkan device Roblox destroyed"
         );
     }
-    if let Some(mut decoder) = host.gpu.take() {
-        unsafe { decoder.destroy(&host.device) };
+    if let Some(mut transcoder) = host.gpu.take() {
+        unsafe { transcoder.destroy(&host.device) };
     }
-    unsafe { host.texels.destroy(&host.device) };
+    unsafe { host.cpu_blocks.destroy(&host.device) };
 }
 
 unsafe fn free_slab(device: &ash::Device, slab: &Slab) {
@@ -657,20 +694,35 @@ unsafe fn free_slab(device: &ash::Device, slab: &Slab) {
     }
 }
 
-fn substitute(format: vk::Format) -> Option<(Etc2Format, vk::Format)> {
+fn substitute(format: vk::Format) -> Option<(BlockFormats, vk::Format)> {
     let etc2 = Etc2Format::from_vk(format.as_raw())?;
     let srgb = matches!(
         format,
         vk::Format::ETC2_R8G8B8_SRGB_BLOCK | vk::Format::ETC2_R8G8B8A8_SRGB_BLOCK
     );
-    Some((
-        etc2,
-        if srgb {
-            vk::Format::R8G8B8A8_SRGB
-        } else {
-            vk::Format::R8G8B8A8_UNORM
-        },
-    ))
+    let (bc, stored) = match (etc2, srgb) {
+        (Etc2Format::Rgb8, false) => (BcFormat::Bc7, vk::Format::BC7_UNORM_BLOCK),
+        (Etc2Format::Rgb8, true) => (BcFormat::Bc1, vk::Format::BC1_RGB_SRGB_BLOCK),
+        (Etc2Format::Rgba8, false) => (BcFormat::Bc3, vk::Format::BC3_UNORM_BLOCK),
+        (Etc2Format::Rgba8, true) => (BcFormat::Bc3, vk::Format::BC3_SRGB_BLOCK),
+    };
+    Some((BlockFormats { etc2, bc }, stored))
+}
+
+fn substitute_on_device(format: vk::Format) -> Option<(BlockFormats, vk::Format)> {
+    SUBSTITUTING
+        .load(Ordering::Relaxed)
+        .then(|| substitute(format))
+        .flatten()
+}
+
+fn substitute_on(
+    physical_device: vk::PhysicalDevice,
+    format: vk::Format,
+) -> Option<(BlockFormats, vk::Format)> {
+    emulated(physical_device)
+        .then(|| substitute(format))
+        .flatten()
 }
 
 unsafe extern "system" fn get_physical_device_features(
@@ -682,12 +734,21 @@ unsafe extern "system" fn get_physical_device_features(
     };
     unsafe { host(physical_device, p_features) };
     if let Some(features) = unsafe { p_features.as_mut() } {
-        if features.texture_compression_etc2 == vk::FALSE {
+        if needs_emulation(features) {
             features.texture_compression_etc2 = vk::TRUE;
             static LOGGED: AtomicBool = AtomicBool::new(false);
             if !LOGGED.swap(true, Ordering::Relaxed) {
-                tracing::info!("vk-etc2: advertising textureCompressionETC2 (decoded by Eclipse)");
+                tracing::info!(
+                    "vk-etc2: advertising textureCompressionETC2 (stored as BC by Eclipse)"
+                );
             }
+        } else if features.texture_compression_etc2 == vk::FALSE {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            warn_once(
+                &WARNED,
+                "the GPU stores neither ETC2 nor BC textures, so Roblox keeps its half-size \
+                 textures",
+            );
         }
     }
 }
@@ -702,7 +763,7 @@ unsafe extern "system" fn get_format_properties(
     else {
         return;
     };
-    let format = substitute(format).map_or(format, |(_, rgba)| rgba);
+    let format = substitute_on(physical_device, format).map_or(format, |(_, stored)| stored);
     unsafe { host(physical_device, format, p_properties) };
 }
 
@@ -720,13 +781,7 @@ unsafe extern "system" fn get_image_format_properties(
     else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    let (format, flags) = match substitute(format) {
-        Some((_, rgba)) => (
-            rgba,
-            flags & !vk::ImageCreateFlags::BLOCK_TEXEL_VIEW_COMPATIBLE,
-        ),
-        None => (format, flags),
-    };
+    let format = substitute_on(physical_device, format).map_or(format, |(_, stored)| stored);
     unsafe {
         host(
             physical_device,
@@ -749,18 +804,17 @@ unsafe extern "system" fn create_image(
     let Some(host) = load::<vk::PFN_vkCreateImage>(&HOST_CREATE_IMAGE) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    let Some((etc2, rgba)) =
-        (unsafe { p_create_info.as_ref() }).and_then(|info| substitute(info.format))
+    let Some((formats, stored)) =
+        (unsafe { p_create_info.as_ref() }).and_then(|info| substitute_on_device(info.format))
     else {
         return unsafe { host(device, p_create_info, p_allocator, p_image) };
     };
     let mut info = unsafe { *p_create_info };
-    info.format = rgba;
-    info.flags &= !vk::ImageCreateFlags::BLOCK_TEXEL_VIEW_COMPATIBLE;
+    info.format = stored;
     let r = unsafe { host(device, &info, p_allocator, p_image) };
     if r == vk::Result::SUCCESS {
         if let Some(image) = unsafe { p_image.as_ref() } {
-            with_tracking(|t| t.images.insert(image.as_raw(), etc2));
+            with_tracking(|t| t.images.insert(image.as_raw(), formats));
         }
     }
     r
@@ -786,10 +840,10 @@ unsafe extern "system" fn create_image_view(
     let Some(host) = load::<vk::PFN_vkCreateImageView>(&HOST_CREATE_IMAGE_VIEW) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    match (unsafe { p_create_info.as_ref() }).and_then(|info| substitute(info.format)) {
-        Some((_, rgba)) => {
+    match (unsafe { p_create_info.as_ref() }).and_then(|info| substitute_on_device(info.format)) {
+        Some((_, stored)) => {
             let mut info = unsafe { *p_create_info };
-            info.format = rgba;
+            info.format = stored;
             unsafe { host(device, &info, p_allocator, p_view) }
         }
         None => unsafe { host(device, p_create_info, p_allocator, p_view) },
@@ -823,12 +877,12 @@ unsafe extern "system" fn destroy_buffer(
     if let Some(host) = load::<vk::PFN_vkDestroyBuffer>(&HOST_DESTROY_BUFFER) {
         unsafe { host(device, buffer, p_allocator) };
     }
-    let decoded = with_tracking(|t| {
+    let transcoded = with_tracking(|t| {
         t.buffer_memory.remove(&buffer.as_raw());
-        t.decoded.remove(&buffer.as_raw())
+        t.transcoded.remove(&buffer.as_raw())
     })
     .flatten();
-    if let Some(releases) = decoded {
+    if let Some(releases) = transcoded {
         if let Ok(mut host) = HOST.lock() {
             if let Some(host) = host.as_mut() {
                 unsafe { host.release(releases) };
@@ -963,19 +1017,19 @@ unsafe extern "system" fn end_command_buffer(command_buffer: vk::CommandBuffer) 
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
     if gpu::any_unsubmitted() {
-        with_decoder(|decoder, device| unsafe { decoder.end(device, command_buffer) });
+        with_transcoder(|transcoder, device| unsafe { transcoder.end(device, command_buffer) });
     }
     unsafe { host(command_buffer) }
 }
 
-fn submit_decodes_before(queue: vk::Queue, command_buffers: &[vk::CommandBuffer]) {
+fn submit_transcodes_before(queue: vk::Queue, command_buffers: &[vk::CommandBuffer]) {
     static FAILED: AtomicBool = AtomicBool::new(false);
-    with_decoder(|decoder, device| {
-        if let Err(error) = unsafe { decoder.submit_before(device, queue, command_buffers) } {
+    with_transcoder(|transcoder, device| {
+        if let Err(error) = unsafe { transcoder.submit_before(device, queue, command_buffers) } {
             if !FAILED.swap(true, Ordering::Relaxed) {
                 tracing::error!(
                     %error,
-                    "vk-etc2: submitting ETC2 decodes failed; those textures stay blank"
+                    "vk-etc2: submitting ETC2 transcodes failed; those textures stay blank"
                 );
             }
         }
@@ -1004,7 +1058,7 @@ unsafe extern "system" fn queue_submit(
             })
             .copied()
             .collect();
-        submit_decodes_before(queue, &command_buffers);
+        submit_transcodes_before(queue, &command_buffers);
     }
     unsafe { host(queue, submit_count, p_submits, fence) }
 }
@@ -1040,7 +1094,7 @@ unsafe extern "system" fn queue_submit2(
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
     if gpu::any_unsubmitted() {
-        submit_decodes_before(queue, &unsafe {
+        submit_transcodes_before(queue, &unsafe {
             submit2_command_buffers(submit_count, p_submits)
         });
     }
@@ -1057,7 +1111,7 @@ unsafe extern "system" fn queue_submit2_khr(
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
     if gpu::any_unsubmitted() {
-        submit_decodes_before(queue, &unsafe {
+        submit_transcodes_before(queue, &unsafe {
             submit2_command_buffers(submit_count, p_submits)
         });
     }
@@ -1108,6 +1162,14 @@ struct RegionLayout {
     block_rows: usize,
     layer_bytes: usize,
     layers: usize,
+    blocks_wide: usize,
+    blocks_high: usize,
+}
+
+impl RegionLayout {
+    fn transcoded_layer_bytes(&self, bc: BcFormat) -> usize {
+        self.blocks_wide * self.blocks_high * bc.block_bytes()
+    }
 }
 
 fn region_layout(format: Etc2Format, region: &vk::BufferImageCopy) -> RegionLayout {
@@ -1129,106 +1191,101 @@ fn region_layout(format: Etc2Format, region: &vk::BufferImageCopy) -> RegionLayo
         block_rows,
         layer_bytes: blocks_per_row * block_rows * format.block_bytes(),
         layers,
+        blocks_wide: region.image_extent.width.div_ceil(4) as usize,
+        blocks_high: region.image_extent.height.div_ceil(4) as usize,
     }
 }
 
-fn decoded_bytes(format: Etc2Format, region: &vk::BufferImageCopy) -> usize {
-    let extent = region.image_extent;
-    extent.width as usize * extent.height as usize * 4 * region_layout(format, region).layers
+fn transcoded_bytes(formats: BlockFormats, region: &vk::BufferImageCopy) -> usize {
+    let layout = region_layout(formats.etc2, region);
+    layout.transcoded_layer_bytes(formats.bc) * layout.layers
 }
 
-fn decode_region(
-    format: Etc2Format,
+fn transcode_region(
+    formats: BlockFormats,
     mapped: &[u8],
     region: &vk::BufferImageCopy,
     staging: &mut [u8],
 ) {
-    let layout = region_layout(format, region);
-    let width = region.image_extent.width;
-    let layer_texel_bytes = staging.len() / layout.layers;
-    if layout.layer_bytes == 0 || layer_texel_bytes == 0 {
+    let layout = region_layout(formats.etc2, region);
+    let transcoded_layer_bytes = layout.transcoded_layer_bytes(formats.bc);
+    if layout.layer_bytes == 0 || transcoded_layer_bytes == 0 {
         return;
     }
     let layers = mapped
         .chunks_exact(layout.layer_bytes)
-        .zip(staging.chunks_exact_mut(layer_texel_bytes));
+        .zip(staging.chunks_exact_mut(transcoded_layer_bytes));
     for (mapped, staging) in layers {
-        decode_layer(format, mapped, layout.blocks_per_row, width, staging);
+        transcode_layer(formats, mapped, &layout, staging);
     }
 }
 
-fn decode_threads() -> usize {
+fn transcode_threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
         std::thread::available_parallelism()
             .map_or(1, NonZeroUsize::get)
-            .min(MAX_DECODE_THREADS)
+            .min(MAX_TRANSCODE_THREADS)
     })
 }
 
-fn decode_layer(
-    format: Etc2Format,
+fn transcode_layer(
+    formats: BlockFormats,
     mapped: &[u8],
-    blocks_per_row: usize,
-    width: u32,
+    layout: &RegionLayout,
     staging: &mut [u8],
 ) {
-    let block_rows_per_task = (BLOCKS_PER_DECODE_TASK / blocks_per_row).max(1);
-    let mapped_task_bytes = block_rows_per_task * blocks_per_row * format.block_bytes();
-    let staging_task_bytes = block_rows_per_task * 4 * width as usize * 4;
+    let block_rows_per_task = (BLOCKS_PER_TRANSCODE_TASK / layout.blocks_per_row).max(1);
+    let mapped_task_bytes =
+        block_rows_per_task * layout.blocks_per_row * formats.etc2.block_bytes();
+    let staging_task_bytes = block_rows_per_task * layout.blocks_wide * formats.bc.block_bytes();
     let task_count = staging.len().div_ceil(staging_task_bytes);
     let tasks = Mutex::new(
         mapped
             .chunks(mapped_task_bytes)
             .zip(staging.chunks_mut(staging_task_bytes)),
     );
-    let decode_tasks = || loop {
+    let transcode_tasks = || loop {
         let task = tasks.lock().unwrap_or_else(PoisonError::into_inner).next();
         let Some((mapped, staging)) = task else {
             break;
         };
-        decode_block_rows(format, mapped, blocks_per_row, width, staging);
+        transcode_block_rows(formats, mapped, layout, staging);
     };
     std::thread::scope(|scope| {
-        for _ in 1..task_count.min(decode_threads()) {
+        for _ in 1..task_count.min(transcode_threads()) {
             let spawned = std::thread::Builder::new()
                 .name("eclipse-etc2".to_owned())
-                .spawn_scoped(scope, decode_tasks);
+                .spawn_scoped(scope, transcode_tasks);
             if let Err(error) = spawned {
                 static LOGGED: AtomicBool = AtomicBool::new(false);
                 if !LOGGED.swap(true, Ordering::Relaxed) {
                     tracing::warn!(
                         %error,
-                        "vk-etc2: cannot start an ETC2 decode thread; \
-                         the uploading thread decodes alone"
+                        "vk-etc2: cannot start an ETC2 transcode thread; \
+                         the uploading thread transcodes alone"
                     );
                 }
                 break;
             }
         }
-        decode_tasks();
+        transcode_tasks();
     });
 }
 
-fn decode_block_rows(
-    format: Etc2Format,
+fn transcode_block_rows(
+    formats: BlockFormats,
     mapped: &[u8],
-    blocks_per_row: usize,
-    width: u32,
+    layout: &RegionLayout,
     staging: &mut [u8],
 ) {
-    let row_bytes = width as usize * 4;
-    let mut block_row = vec![0u8; blocks_per_row * format.block_bytes()];
-    let mut band = vec![0u8; 4 * row_bytes];
+    let mut block_row = vec![0u8; layout.blocks_per_row * formats.etc2.block_bytes()];
     let block_rows = mapped
         .chunks_exact(block_row.len())
-        .zip(staging.chunks_mut(band.len()));
+        .zip(staging.chunks_exact_mut(layout.blocks_wide * formats.bc.block_bytes()));
     for (mapped, staging) in block_rows {
         read_mapped(mapped, &mut block_row);
-        let band = &mut band[..staging.len()];
-        let height = (band.len() / row_bytes) as u32;
-        etc2::decode(format, &block_row, blocks_per_row, width, height, band);
-        staging.copy_from_slice(band);
+        etc2::transcode(formats.etc2, formats.bc, &block_row, staging);
     }
 }
 
@@ -1374,8 +1431,8 @@ unsafe extern "system" fn cmd_copy_buffer_to_image(
     else {
         return;
     };
-    let format = with_tracking(|t| t.images.get(&dst_image.as_raw()).copied()).flatten();
-    let Some(format) = format else {
+    let formats = with_tracking(|t| t.images.get(&dst_image.as_raw()).copied()).flatten();
+    let Some(formats) = formats else {
         return unsafe {
             host_copy(
                 command_buffer,
@@ -1398,14 +1455,14 @@ unsafe extern "system" fn cmd_copy_buffer_to_image(
     let Some((sources, recording)) = with_tracking(|t| {
         let sources: Vec<Option<&[u8]>> = regions
             .iter()
-            .map(|region| unsafe { source_bytes(t, src_buffer, format, region) })
+            .map(|region| unsafe { source_bytes(t, src_buffer, formats.etc2, region) })
             .collect();
         (sources, t.recording(command_buffer))
     }) else {
         return;
     };
     let mut copies = Vec::with_capacity(regions.len());
-    let mut texel_bytes = 0;
+    let mut block_bytes = 0;
     if let Ok(mut host) = HOST.lock() {
         if let Some(host) = host.as_mut() {
             for (region, source) in regions.iter().zip(sources) {
@@ -1416,22 +1473,22 @@ unsafe extern "system" fn cmd_copy_buffer_to_image(
                     );
                     continue;
                 };
-                let Some(staged) = (unsafe { host.stage(format, region, source, recording) })
+                let Some(staged) = (unsafe { host.stage(formats, region, source, recording) })
                 else {
                     warn_once(
                         &NO_STAGING,
-                        "no staging buffer for decoded ETC2 texels; that texture stays blank",
+                        "no staging buffer for a transcoded ETC2 upload; that texture stays blank",
                     );
                     continue;
                 };
-                texel_bytes += decoded_bytes(format, region) as u64;
+                block_bytes += transcoded_bytes(formats, region) as u64;
                 copies.push((region, staged));
             }
             if copies
                 .iter()
-                .any(|(_, staged)| matches!(staged.release, Release::Decode(_)))
+                .any(|(_, staged)| matches!(staged.release, Release::GpuBlocks(_)))
             {
-                unsafe { gpu::wait_for_decodes(&host.device, command_buffer) };
+                unsafe { gpu::wait_for_transcodes(&host.device, command_buffer) };
             }
         }
     }
@@ -1457,18 +1514,21 @@ unsafe extern "system" fn cmd_copy_buffer_to_image(
     }
     if !releases.is_empty() {
         with_tracking(|t| {
-            t.decoded
+            t.transcoded
                 .entry(src_buffer.as_raw())
                 .or_default()
                 .extend(releases)
         });
         if !UPLOADED.swap(true, Ordering::Relaxed) {
-            tracing::info!(?format, "vk-etc2: first ETC2 texture decoded and uploaded");
+            tracing::info!(
+                ?formats,
+                "vk-etc2: first ETC2 texture transcoded and uploaded"
+            );
         }
     }
     if let Ok(mut host) = HOST.lock() {
         if let Some(host) = host.as_mut() {
-            host.uploads.record(texel_bytes, started.elapsed());
+            host.uploads.record(block_bytes, started.elapsed());
         }
     }
 }
@@ -1504,9 +1564,22 @@ mod tests {
         }
     }
 
-    fn decoded(format: Etc2Format, mapped: &[u8], region: &vk::BufferImageCopy) -> Vec<u8> {
-        let mut staging = vec![0u8; decoded_bytes(format, region)];
-        decode_region(format, mapped, region, &mut staging);
+    pub(super) const RGB_AS_BC1: BlockFormats = BlockFormats {
+        etc2: Etc2Format::Rgb8,
+        bc: BcFormat::Bc1,
+    };
+    pub(super) const RGB_AS_BC7: BlockFormats = BlockFormats {
+        etc2: Etc2Format::Rgb8,
+        bc: BcFormat::Bc7,
+    };
+    pub(super) const RGBA_AS_BC3: BlockFormats = BlockFormats {
+        etc2: Etc2Format::Rgba8,
+        bc: BcFormat::Bc3,
+    };
+
+    fn transcoded(formats: BlockFormats, mapped: &[u8], region: &vk::BufferImageCopy) -> Vec<u8> {
+        let mut staging = vec![0u8; transcoded_bytes(formats, region)];
+        transcode_region(formats, mapped, region, &mut staging);
         staging
     }
 
@@ -1598,7 +1671,7 @@ mod tests {
         totals.record(1024, Duration::from_micros(900));
         totals.record(16, Duration::from_micros(100));
         assert_eq!(totals.calls, 3);
-        assert_eq!(totals.texel_bytes, 5136);
+        assert_eq!(totals.block_bytes, 5136);
         assert_eq!(totals.time, Duration::from_micros(1300));
         assert_eq!(totals.longest, Duration::from_micros(900));
     }
@@ -1617,55 +1690,93 @@ mod tests {
     }
 
     #[test]
-    fn a_level_shared_between_decode_tasks_matches_one_pass_over_it() {
-        for (format, width, height, row) in [
-            (Etc2Format::Rgb8, 512, 512, 0),
-            (Etc2Format::Rgba8, 1024, 256, 0),
-            (Etc2Format::Rgba8, 301, 515, 320),
+    fn a_level_shared_between_transcode_tasks_matches_one_pass_over_it() {
+        for (formats, width, height, row) in [
+            (RGB_AS_BC1, 512, 512, 0),
+            (RGB_AS_BC7, 512, 512, 0),
+            (RGBA_AS_BC3, 1024, 256, 0),
+            (RGBA_AS_BC3, 301, 515, 320),
         ] {
             let region = region(width, height, row, 0, 1);
-            let layout = region_layout(format, &region);
-            assert!(layout.blocks_per_row * layout.block_rows > 2 * BLOCKS_PER_DECODE_TASK);
+            let layout = region_layout(formats.etc2, &region);
+            assert!(layout.blocks_per_row * layout.block_rows > 2 * BLOCKS_PER_TRANSCODE_TASK);
             let mapped = noise(layout.layer_bytes);
-            let mut one_pass = vec![0u8; decoded_bytes(format, &region)];
-            etc2::decode(
-                format,
-                &mapped,
-                layout.blocks_per_row,
-                width,
-                height,
-                &mut one_pass,
-            );
+            let mut one_pass = vec![0u8; transcoded_bytes(formats, &region)];
+            let block_rows = mapped
+                .chunks_exact(layout.blocks_per_row * formats.etc2.block_bytes())
+                .zip(one_pass.chunks_exact_mut(layout.blocks_wide * formats.bc.block_bytes()));
+            for (etc2_row, stored_row) in block_rows {
+                etc2::transcode(formats.etc2, formats.bc, etc2_row, stored_row);
+            }
             assert!(
-                decoded(format, &mapped, &region) == one_pass,
-                "{format:?} {width}x{height} row {row}"
+                transcoded(formats, &mapped, &region) == one_pass,
+                "{formats:?} {width}x{height} row {row}"
             );
         }
     }
 
     #[test]
-    fn decoded_size_counts_four_bytes_per_texel_in_every_layer() {
+    fn a_transcoded_upload_takes_one_bc_block_for_each_etc2_block() {
+        let level = region(2048, 2048, 0, 0, 1);
+        for (formats, etc2_bytes_per_stored_byte) in
+            [(RGB_AS_BC1, 1), (RGBA_AS_BC3, 1), (RGB_AS_BC7, 2)]
+        {
+            assert_eq!(
+                transcoded_bytes(formats, &level),
+                region_layout(formats.etc2, &level).layer_bytes * etc2_bytes_per_stored_byte,
+                "{formats:?}"
+            );
+        }
         assert_eq!(
-            decoded_bytes(Etc2Format::Rgb8, &region(6, 5, 0, 0, 1)),
-            6 * 5 * 4
+            transcoded_bytes(RGB_AS_BC1, &region(6, 5, 0, 0, 1)),
+            2 * 2 * 8
         );
         assert_eq!(
-            decoded_bytes(Etc2Format::Rgba8, &region(8, 8, 16, 12, 6)),
-            8 * 8 * 4 * 6
+            transcoded_bytes(RGB_AS_BC7, &region(6, 5, 8, 0, 1)),
+            2 * 2 * 16
+        );
+        assert_eq!(
+            transcoded_bytes(RGBA_AS_BC3, &region(8, 8, 16, 12, 6)),
+            2 * 2 * 16 * 6
         );
     }
 
     #[test]
-    fn etc2_formats_are_backed_by_rgba8_in_the_same_colour_space() {
-        assert_eq!(
-            substitute(vk::Format::ETC2_R8G8B8_UNORM_BLOCK),
-            Some((Etc2Format::Rgb8, vk::Format::R8G8B8A8_UNORM))
-        );
-        assert_eq!(
-            substitute(vk::Format::ETC2_R8G8B8A8_SRGB_BLOCK),
-            Some((Etc2Format::Rgba8, vk::Format::R8G8B8A8_SRGB))
-        );
+    fn etc2_formats_are_stored_as_bc_formats_of_the_same_colour_space() {
+        for (etc2, stored) in [
+            (
+                vk::Format::ETC2_R8G8B8_UNORM_BLOCK,
+                (RGB_AS_BC7, vk::Format::BC7_UNORM_BLOCK),
+            ),
+            (
+                vk::Format::ETC2_R8G8B8_SRGB_BLOCK,
+                (RGB_AS_BC1, vk::Format::BC1_RGB_SRGB_BLOCK),
+            ),
+            (
+                vk::Format::ETC2_R8G8B8A8_UNORM_BLOCK,
+                (RGBA_AS_BC3, vk::Format::BC3_UNORM_BLOCK),
+            ),
+            (
+                vk::Format::ETC2_R8G8B8A8_SRGB_BLOCK,
+                (RGBA_AS_BC3, vk::Format::BC3_SRGB_BLOCK),
+            ),
+        ] {
+            assert_eq!(substitute(etc2), Some(stored));
+        }
         assert_eq!(substitute(vk::Format::BC1_RGB_UNORM_BLOCK), None);
+    }
+
+    #[test]
+    fn only_a_gpu_without_etc2_that_stores_bc_is_emulated() {
+        let features = |etc2: bool, bc: bool| vk::PhysicalDeviceFeatures {
+            texture_compression_etc2: etc2.into(),
+            texture_compression_bc: bc.into(),
+            ..Default::default()
+        };
+        assert!(needs_emulation(&features(false, true)));
+        assert!(!needs_emulation(&features(true, true)));
+        assert!(!needs_emulation(&features(true, false)));
+        assert!(!needs_emulation(&features(false, false)));
     }
 
     #[test]
@@ -1677,7 +1788,9 @@ mod tests {
                 blocks_per_row: 2,
                 block_rows: 2,
                 layer_bytes: 32,
-                layers: 1
+                layers: 1,
+                blocks_wide: 2,
+                blocks_high: 2,
             }
         );
     }
@@ -1689,6 +1802,23 @@ mod tests {
         assert_eq!(layout.block_rows, 3);
         assert_eq!(layout.layer_bytes, 4 * 3 * 16);
         assert_eq!(layout.layers, 6);
+        assert_eq!((layout.blocks_wide, layout.blocks_high), (2, 2));
+    }
+
+    #[test]
+    fn padding_blocks_at_the_end_of_each_row_are_left_out() {
+        let red = (0xF0u64 << 56).to_be_bytes();
+        let blue = (0xFFu64 << 40).to_be_bytes();
+        let src = [red, blue, blue, blue, red, red].concat();
+        let stored = [red, blue].map(|etc2| {
+            let mut block = [0u8; 8];
+            etc2::transcode(Etc2Format::Rgb8, BcFormat::Bc1, &etc2, &mut block);
+            block
+        });
+        assert_eq!(
+            transcoded(RGB_AS_BC1, &src, &region(4, 8, 12, 0, 1)),
+            stored.concat()
+        );
     }
 
     #[test]
@@ -1696,20 +1826,23 @@ mod tests {
         let layout = region_layout(Etc2Format::Rgb8, &region(1, 1, 0, 0, 1));
         assert_eq!(layout.layer_bytes, 8);
         let src = (0xF0u64 << 56).to_be_bytes();
-        assert_eq!(
-            decoded(Etc2Format::Rgb8, &src, &region(1, 1, 0, 0, 1)),
-            vec![255, 2, 2, 255]
-        );
+        let mut block = [0u8; 8];
+        etc2::transcode(Etc2Format::Rgb8, BcFormat::Bc1, &src, &mut block);
+        assert_eq!(transcoded(RGB_AS_BC1, &src, &region(1, 1, 0, 0, 1)), block);
     }
 
     #[test]
-    fn every_array_layer_is_decoded_into_its_own_slice() {
+    fn every_array_layer_is_transcoded_into_its_own_slice() {
         let red = (0xF0u64 << 56).to_be_bytes();
         let blue = (0xFFu64 << 40).to_be_bytes();
         let src = [red, blue].concat();
-        let texels = decoded(Etc2Format::Rgb8, &src, &region(4, 4, 0, 0, 2));
-        assert_eq!(texels.len(), 2 * 4 * 4 * 4);
-        assert_eq!(&texels[..4], &[255, 2, 2, 255]);
-        assert_eq!(&texels[64..68], &[2, 2, 255, 255]);
+        let blocks = transcoded(RGB_AS_BC7, &src, &region(4, 4, 0, 0, 2));
+        let stored = [red, blue].map(|etc2| {
+            let mut block = [0u8; 16];
+            etc2::transcode(Etc2Format::Rgb8, BcFormat::Bc7, &etc2, &mut block);
+            block
+        });
+        assert_ne!(stored[0], stored[1]);
+        assert_eq!(blocks, stored.concat());
     }
 }
