@@ -850,18 +850,16 @@ impl ApplicationHandler for GlTestApp {
             WindowEvent::CloseRequested => event_loop.exit(),
 
             WindowEvent::RedrawRequested if self.outcome.is_none() => {
-                let result = self.window.as_ref().map_or_else(
-                    || Err(EglError::UnsupportedDisplay),
-                    |window| {
-                        let surface = EngineGlSurface::from_window(window)?;
-                        let geometry = surface.geometry();
-                        render_test_frames(&surface, GL_TEST_FRAMES)?;
-                        Ok(GlTestReport {
-                            geometry,
-                            frames: GL_TEST_FRAMES,
-                        })
-                    },
-                );
+                let window = self.window.as_ref().ok_or(EglError::UnsupportedDisplay);
+                let result = window.and_then(|window| {
+                    let surface = EngineGlSurface::from_window(window)?;
+                    let geometry = surface.geometry();
+                    render_test_frames(&surface, GL_TEST_FRAMES)?;
+                    Ok(GlTestReport {
+                        geometry,
+                        frames: GL_TEST_FRAMES,
+                    })
+                });
                 self.outcome = Some(result);
                 event_loop.exit();
             }
@@ -977,11 +975,8 @@ impl ApplicationHandler for GlAnwTestApp {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::RedrawRequested if self.outcome.is_none() => {
-                let result = self.window.as_ref().map_or_else(
-                    || Err(EglError::UnsupportedDisplay),
-                    Self::render_engine_style,
-                );
-                self.outcome = Some(result);
+                let window = self.window.as_ref().ok_or(EglError::UnsupportedDisplay);
+                self.outcome = Some(window.and_then(Self::render_engine_style));
                 event_loop.exit();
             }
             _ => {}
