@@ -945,6 +945,9 @@ fn run_client(launch: LaunchCommand, supervision: Option<Supervision>) -> ExitCo
     if let Err(error) = eclipse::runtime::map_large_allocations_separately() {
         tracing::warn!("{error}");
     }
+    if let Err(error) = eclipse::runtime::return_freed_heap_regularly() {
+        tracing::warn!("freed memory stays with Eclipse: {error}");
+    }
     eclipse::audio::hotplug::follow_chosen_devices(eclipse::loader::reopen_audio_streams);
     let loaded = eclipse_config::load();
     eclipse::gpu::configure(loaded.config.vulkan_device);

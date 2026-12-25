@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use directories::ProjectDirs;
 use eclipse_config::temp_file::TempFile;
@@ -151,7 +152,7 @@ fn art_feature_string<const N: usize>(features: [(&str, bool); N]) -> String {
     out
 }
 
-const SEPARATELY_MAPPED_ALLOCATION_BYTES: libc::c_int = 128 * 1024;
+const SEPARATELY_MAPPED_ALLOCATION_BYTES: libc::c_int = 1024 * 1024;
 
 pub fn map_large_allocations_separately() -> Result<(), RuntimeError> {
     match unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, SEPARATELY_MAPPED_ALLOCATION_BYTES) } {
@@ -160,6 +161,22 @@ pub fn map_large_allocations_separately() -> Result<(), RuntimeError> {
             SEPARATELY_MAPPED_ALLOCATION_BYTES,
         )),
     }
+}
+
+const FREED_HEAP_RETURN_INTERVAL: Duration = Duration::from_secs(60);
+
+pub fn return_freed_heap_regularly() -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("eclipse-heap".to_owned())
+        .spawn(|| loop {
+            std::thread::sleep(FREED_HEAP_RETURN_INTERVAL);
+            return_freed_heap();
+        })
+        .map(drop)
+}
+
+pub fn return_freed_heap() {
+    unsafe { libc::malloc_trim(0) };
 }
 
 #[must_use]
