@@ -46,8 +46,7 @@ static HOST_QUEUE_SUBMIT2: AtomicU64 = AtomicU64::new(0);
 static HOST_QUEUE_SUBMIT2_KHR: AtomicU64 = AtomicU64::new(0);
 
 const SLAB_BYTES: u64 = 16 * 1024 * 1024;
-const PREPARED_CPU_SLABS: usize = 4;
-const IDLE_SLAB_KEEP_BYTES: u64 = 256 * 1024 * 1024;
+const IDLE_SLAB_KEEP_BYTES: u64 = 64 * 1024 * 1024;
 const REGION_ALIGN_BYTES: u64 = 64;
 const MAX_TRANSCODE_THREADS: usize = 4;
 const BLOCKS_PER_TRANSCODE_TASK: usize = 4096;
@@ -112,16 +111,13 @@ fn slab_with_room(spaces: impl Iterator<Item = SlabSpace>, len: u64) -> Option<u
     smallest_idle.map(|(index, _)| index)
 }
 
-fn surplus_idle_slab(
-    spaces: impl Iterator<Item = SlabSpace> + Clone,
-    keep_idle_bytes: u64,
-) -> Option<usize> {
+fn surplus_idle_slab(spaces: impl Iterator<Item = SlabSpace> + Clone) -> Option<usize> {
     let idle = spaces
         .clone()
         .enumerate()
         .filter(|(_, space)| space.is_idle());
     let idle_bytes: u64 = idle.clone().map(|(_, space)| space.capacity).sum();
-    if idle_bytes <= keep_idle_bytes {
+    if idle_bytes <= IDLE_SLAB_KEEP_BYTES {
         return None;
     }
     idle.max_by_key(|(_, space)| space.capacity)
@@ -152,17 +148,15 @@ struct SlabPool {
     slabs: Vec<Slab>,
     placement: Placement,
     usage: vk::BufferUsageFlags,
-    keep_idle_bytes: u64,
     added: u64,
 }
 
 impl SlabPool {
-    fn new(placement: Placement, usage: vk::BufferUsageFlags, keep_idle_bytes: u64) -> Self {
+    fn new(placement: Placement, usage: vk::BufferUsageFlags) -> Self {
         Self {
             slabs: Vec::new(),
             placement,
             usage,
-            keep_idle_bytes,
             added: 0,
         }
     }
@@ -171,14 +165,9 @@ impl SlabPool {
         &mut self,
         device: &ash::Device,
         memory: &vk::PhysicalDeviceMemoryProperties,
-        slabs: usize,
     ) {
-        for _ in 0..slabs {
-            match unsafe { allocate_slab(device, memory, SLAB_BYTES, self.placement, self.usage) } {
-                Some(slab) => self.slabs.push(slab),
-                None => break,
-            }
-        }
+        let slab = unsafe { allocate_slab(device, memory, SLAB_BYTES, self.placement, self.usage) };
+        self.slabs.extend(slab);
     }
 
     unsafe fn stage(
@@ -212,10 +201,7 @@ impl SlabPool {
             slab.space.release();
         }
         let mut freed = Vec::new();
-        while let Some(surplus) = surplus_idle_slab(
-            self.slabs.iter().map(|slab| slab.space),
-            self.keep_idle_bytes,
-        ) {
+        while let Some(surplus) = surplus_idle_slab(self.slabs.iter().map(|slab| slab.space)) {
             let slab = self.slabs.swap_remove(surplus);
             unsafe { free_slab(device, &slab) };
             freed.push(slab.buffer);
@@ -638,13 +624,9 @@ pub(crate) fn device_created(
             None
         }
     };
-    let mut cpu_blocks = SlabPool::new(
-        Placement::Mapped,
-        vk::BufferUsageFlags::TRANSFER_SRC,
-        IDLE_SLAB_KEEP_BYTES,
-    );
+    let mut cpu_blocks = SlabPool::new(Placement::Mapped, vk::BufferUsageFlags::TRANSFER_SRC);
     if gpu.is_none() {
-        unsafe { cpu_blocks.prepare(&device, &memory, PREPARED_CPU_SLABS) };
+        unsafe { cpu_blocks.prepare(&device, &memory) };
     }
     let host = Host {
         device,
@@ -1630,21 +1612,16 @@ mod tests {
     #[test]
     fn idle_slabs_beyond_the_keep_limit_are_given_up_largest_first() {
         let kept = [space(IDLE_SLAB_KEEP_BYTES, 0, 0), space(SLAB_BYTES, 0, 1)];
-        assert_eq!(
-            surplus_idle_slab(kept.into_iter(), IDLE_SLAB_KEEP_BYTES),
-            None
-        );
+        assert_eq!(surplus_idle_slab(kept.into_iter()), None);
+        let one_slab_over = [space(IDLE_SLAB_KEEP_BYTES, 0, 0), space(SLAB_BYTES, 0, 0)];
+        assert_eq!(surplus_idle_slab(one_slab_over.into_iter()), Some(0));
         let over = [
             space(SLAB_BYTES, 0, 0),
             space(2 * IDLE_SLAB_KEEP_BYTES, 0, 1),
             space(IDLE_SLAB_KEEP_BYTES, 0, 0),
             space(SLAB_BYTES, 0, 0),
         ];
-        assert_eq!(
-            surplus_idle_slab(over.into_iter(), IDLE_SLAB_KEEP_BYTES),
-            Some(2)
-        );
-        assert_eq!(surplus_idle_slab(kept.into_iter(), SLAB_BYTES), Some(0));
+        assert_eq!(surplus_idle_slab(over.into_iter()), Some(2));
     }
 
     #[test]

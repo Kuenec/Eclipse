@@ -6,7 +6,6 @@ use ash::vk::Handle;
 
 use super::{
     read_mapped, region_layout, transcoded_bytes, BcFormat, BlockFormats, Placement, SlabPool,
-    IDLE_SLAB_KEEP_BYTES,
 };
 
 const TRANSCODE_SPV: &[u8] = include_bytes!("../../../shaders/etc2_to_bc.comp.spv");
@@ -14,9 +13,6 @@ const GROUP_BLOCKS: u32 = 8;
 const WORD_BYTES: u64 = 4;
 const PUSH_BYTES: u32 = 36;
 const TRANSCODE_SETS: u32 = 256;
-const PREPARED_COMPRESSED_SLABS: usize = 1;
-const PREPARED_TRANSCODED_SLABS: usize = 4;
-const COMPRESSED_IDLE_KEEP_BYTES: u64 = 64 * 1024 * 1024;
 
 static UNSUBMITTED: AtomicUsize = AtomicUsize::new(0);
 
@@ -356,19 +352,14 @@ impl GpuTranscoder {
             return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
         }
         let pipeline = unsafe { TranscodePipeline::new(device, TRANSCODE_SETS) }?;
-        let mut compressed = SlabPool::new(
-            Placement::Mapped,
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            COMPRESSED_IDLE_KEEP_BYTES,
-        );
+        let mut compressed = SlabPool::new(Placement::Mapped, vk::BufferUsageFlags::STORAGE_BUFFER);
         let mut transcoded = SlabPool::new(
             Placement::Device,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
-            IDLE_SLAB_KEEP_BYTES,
         );
         unsafe {
-            compressed.prepare(device, memory, PREPARED_COMPRESSED_SLABS);
-            transcoded.prepare(device, memory, PREPARED_TRANSCODED_SLABS);
+            compressed.prepare(device, memory);
+            transcoded.prepare(device, memory);
         }
         Ok(Self {
             pipeline,
