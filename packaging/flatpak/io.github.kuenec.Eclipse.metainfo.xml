@@ -24,7 +24,7 @@
   <screenshots>
     <screenshot type="default">
       <caption>The launch window downloading the official Roblox client</caption>
-      <image>https://raw.githubusercontent.com/Kuenec/Eclipse/v0.1.30/packaging/flatpak/screenshots/first-launch.png</image>
+      <image>https://raw.githubusercontent.com/Kuenec/Eclipse/v0.1.31/packaging/flatpak/screenshots/first-launch.png</image>
     </screenshot>
   </screenshots>
   <url type="homepage">https://github.com/Kuenec/Eclipse</url>
@@ -57,6 +57,21 @@
     <color type="primary" scheme_preference="dark">#9e391b</color>
   </branding>
   <releases>
+    <release version="0.1.31" date="2026-12-25">
+      <description>
+        <ul>
+          <li>
+            Eclipse uses less memory. Roblox's code is read from its file instead of being copied
+            into memory, and memory the graphics driver has finished with goes back to the system
+            every minute. At the login screen this saves about 150 MB.
+          </li>
+          <li>
+            Graphics cards without ETC2 texture support, such as NVIDIA's, start with 48 MB more
+            free graphics memory.
+          </li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.30" date="2026-12-21">
       <description>
         <ul>
