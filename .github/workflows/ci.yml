@@ -130,6 +130,37 @@ jobs:
       - name: Test the tested Roblox list
         run: python3 -m unittest discover --start-directory tools/roblox-tests --pattern 'test_*.py'
 
+  address-sanitizer:
+    name: Tests / AddressSanitizer
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libasound2-dev libdbus-1-dev libfontconfig1-dev libfreetype6-dev pkg-config dbus-daemon
+
+      - name: Install nightly Rust
+        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d
+        with:
+          toolchain: nightly-2026-11-20
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: address-sanitizer
+
+      - name: Run the library tests under AddressSanitizer
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+          ASAN_OPTIONS: detect_leaks=0
+        run: >
+          cargo test --lib --locked --target x86_64-unknown-linux-gnu --
+          --skip mallinfo_fills_every_bionic_field_libroblox_reads
+
   msrv:
     name: MSRV / Rust 1.95 / ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
@@ -252,19 +283,21 @@ jobs:
   ci-success:
     name: CI success
     if: always()
-    needs: [quality, test, msrv, webview, release-build]
+    needs: [quality, test, address-sanitizer, msrv, webview, release-build]
     runs-on: ubuntu-latest
     steps:
       - name: Require every CI job
         env:
           QUALITY_RESULT: ${{ needs.quality.result }}
           TEST_RESULT: ${{ needs.test.result }}
+          SANITIZER_RESULT: ${{ needs.address-sanitizer.result }}
           MSRV_RESULT: ${{ needs.msrv.result }}
           WEBVIEW_RESULT: ${{ needs.webview.result }}
           BUILD_RESULT: ${{ needs.release-build.result }}
         run: |
           test "$QUALITY_RESULT" = success
           test "$TEST_RESULT" = success
+          test "$SANITIZER_RESULT" = success
           test "$MSRV_RESULT" = success
           test "$WEBVIEW_RESULT" = success
           test "$BUILD_RESULT" = success
