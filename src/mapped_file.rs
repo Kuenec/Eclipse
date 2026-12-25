@@ -17,15 +17,11 @@ unsafe impl Sync for MappedFile {}
 
 impl MappedFile {
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
-        let len = file.metadata()?.len();
-        if len == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "the file is empty",
-            ));
-        }
-        Self::range(&file, 0, len)
+        Self::whole(&File::open(path)?)
+    }
+
+    pub(crate) fn whole(file: &File) -> io::Result<Self> {
+        Self::range(file, 0, file.metadata()?.len())
     }
 
     pub(crate) fn range(file: &File, offset: u64, len: u64) -> io::Result<Self> {

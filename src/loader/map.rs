@@ -1,10 +1,9 @@
 use std::ffi::c_void;
+use std::fs::File;
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
-use rustix::mm::{
-    madvise, mmap_anonymous, mprotect, munmap, Advice, MapFlags, MprotectFlags, ProtFlags,
-};
+use rustix::mm::{mmap, mmap_anonymous, mprotect, munmap, MapFlags, MprotectFlags, ProtFlags};
 
 use super::elf::{ElfError, ElfImage, LoadSegment, RelroSegment, PF_R, PF_W, PF_X};
 use super::reloc::{self, RelocError, RelocImage, RelocKind, SymbolResolver};
@@ -144,6 +143,8 @@ pub struct PartialSymbolStats {
     pub unresolved: Vec<String>,
 }
 
+const HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
+
 fn page_floor(addr: u64, page: u64) -> u64 {
     addr & !(page - 1)
 }
@@ -178,6 +179,55 @@ fn reject_shared_pages(loads: &[LoadSegment], page: u64) -> Result<(), MapError>
     Ok(())
 }
 
+fn stays_as_in_the_file(seg: &LoadSegment, page: u64) -> bool {
+    seg.flags & PF_W == 0
+        && seg.file_size == seg.mem_size
+        && seg.vaddr % page == seg.file_offset % page
+}
+
+fn code_fits_huge_pages(seg: &LoadSegment, page: u64) -> bool {
+    let huge_page = HUGE_PAGE_BYTES as u64;
+    seg.flags & PF_X != 0
+        && stays_as_in_the_file(seg, page)
+        && seg.file_size >= huge_page
+        && seg.vaddr % huge_page == seg.file_offset % huge_page
+}
+
+fn reserve_span(span: usize, page: u64) -> Result<NonNull<u8>, MapError> {
+    let page = usize::try_from(page).map_err(|_| MapError::SpanOverflow("page as usize"))?;
+    let alignment = if span >= HUGE_PAGE_BYTES {
+        HUGE_PAGE_BYTES
+    } else {
+        page
+    };
+    let padding = alignment - page;
+    let reserved = span
+        .checked_add(padding)
+        .ok_or(MapError::SpanOverflow("span + alignment"))?;
+    let start = unsafe {
+        mmap_anonymous(
+            std::ptr::null_mut(),
+            reserved,
+            ProtFlags::empty(),
+            MapFlags::PRIVATE,
+        )
+    }
+    .map_err(MapError::Os)?
+    .cast::<u8>();
+    let before = start.align_offset(alignment);
+    let after = padding - before;
+    unsafe {
+        let base = start.add(before);
+        if before > 0 {
+            munmap(start.cast(), before).map_err(MapError::Os)?;
+        }
+        if after > 0 {
+            munmap(base.add(span).cast(), after).map_err(MapError::Os)?;
+        }
+        NonNull::new(base).ok_or(MapError::Os(rustix::io::Errno::NOMEM))
+    }
+}
+
 fn prot_of(flags: u32) -> ProtFlags {
     let mut p = ProtFlags::empty();
     if flags & PF_R != 0 {
@@ -206,7 +256,8 @@ unsafe impl Sync for MappedObject {}
 impl MappedObject {
     pub fn map_and_relocate(
         img: &ElfImage<'_>,
-        file: &[u8],
+        file: &File,
+        bytes: &[u8],
         page_size: u64,
     ) -> Result<(Self, MapStats), MapError> {
         if img.loads.is_empty() {
@@ -232,23 +283,7 @@ impl MappedObject {
             return Err(MapError::NoLoadSegments);
         }
 
-        let ptr = unsafe {
-            mmap_anonymous(
-                std::ptr::null_mut(),
-                span,
-                ProtFlags::empty(),
-                MapFlags::PRIVATE,
-            )
-        }
-        .map_err(MapError::Os)?;
-
-        let base = NonNull::new(ptr.cast::<u8>()).ok_or(MapError::Os(rustix::io::Errno::NOMEM))?;
-
-        const HUGE_PAGE_THRESHOLD: usize = 2 * 1024 * 1024;
-        if span >= HUGE_PAGE_THRESHOLD {
-            let _ = unsafe { madvise(ptr, span, Advice::LinuxHugepage) };
-        }
-
+        let base = reserve_span(span, page_size)?;
         let load_base = base.as_ptr() as u64;
 
         let mut obj = MappedObject {
@@ -258,7 +293,11 @@ impl MappedObject {
         };
 
         for seg in &img.loads {
-            obj.populate_segment(file, seg, page_size)?;
+            if stays_as_in_the_file(seg, page_size) {
+                obj.map_segment(file, bytes.len(), seg, page_size)?;
+            } else {
+                obj.copy_segment(bytes, seg, page_size)?;
+            }
         }
 
         let relas = img
@@ -318,6 +357,11 @@ impl MappedObject {
 
         for seg in &img.loads {
             obj.protect_segment(seg, page_size)?;
+        }
+        for seg in &img.loads {
+            if code_fits_huge_pages(seg, page_size) {
+                obj.gather_into_huge_pages(seg, page_size)?;
+            }
         }
 
         Ok((obj, stats))
@@ -530,7 +574,50 @@ impl MappedObject {
         Ok(stats)
     }
 
-    fn populate_segment(
+    fn map_segment(
+        &mut self,
+        file: &File,
+        file_len: usize,
+        seg: &LoadSegment,
+        page_size: u64,
+    ) -> Result<(), MapError> {
+        let in_file = seg
+            .file_offset
+            .checked_add(seg.file_size)
+            .is_some_and(|end| end <= file_len as u64);
+        if !in_file {
+            return Err(MapError::SegmentOutOfFile(seg.file_offset));
+        }
+        let (pages, len) = self.pages_of(seg, page_size)?;
+        if len == 0 {
+            return Ok(());
+        }
+        unsafe {
+            mmap(
+                pages,
+                len,
+                ProtFlags::READ | ProtFlags::WRITE,
+                MapFlags::PRIVATE | MapFlags::FIXED,
+                file,
+                page_floor(seg.file_offset, page_size),
+            )
+        }
+        .map_err(MapError::Os)?;
+        Ok(())
+    }
+
+    fn gather_into_huge_pages(&self, seg: &LoadSegment, page_size: u64) -> Result<(), MapError> {
+        let (code, len) = self.pages_of(seg, page_size)?;
+        if unsafe { libc::madvise(code, len, libc::MADV_COLLAPSE) } != 0 {
+            tracing::debug!(
+                error = %std::io::Error::last_os_error(),
+                "the kernel keeps this library's code in small pages"
+            );
+        }
+        Ok(())
+    }
+
+    fn copy_segment(
         &mut self,
         file: &[u8],
         seg: &LoadSegment,
@@ -606,27 +693,27 @@ impl MappedObject {
         page_size: u64,
         prot: ProtFlags,
     ) -> Result<(), MapError> {
-        let (seg_start, seg_end) = page_span(seg, page_size)?;
-
-        if seg_end <= seg_start {
+        let (pages, len) = self.pages_of(seg, page_size)?;
+        if len == 0 {
             return Ok(());
         }
-        let off = usize::try_from(seg_start)
-            .map_err(|_| MapError::SpanOverflow("protect offset as usize"))?;
-        let len = usize::try_from(seg_end - seg_start)
-            .map_err(|_| MapError::SpanOverflow("protect len as usize"))?;
-        if off.checked_add(len).map(|e| e > self.span).unwrap_or(true) {
-            return Err(MapError::SpanOverflow("protect range past span"));
-        }
+        unsafe { mprotect(pages, len, mprotect_flags(prot)) }.map_err(MapError::Os)
+    }
 
-        unsafe {
-            mprotect(
-                self.base.as_ptr().add(off).cast(),
-                len,
-                mprotect_flags(prot),
-            )
+    fn pages_of(
+        &self,
+        seg: &LoadSegment,
+        page_size: u64,
+    ) -> Result<(*mut c_void, usize), MapError> {
+        let (start, end) = page_span(seg, page_size)?;
+        let offset = usize::try_from(start)
+            .map_err(|_| MapError::SpanOverflow("segment offset as usize"))?;
+        let len = usize::try_from(end - start)
+            .map_err(|_| MapError::SpanOverflow("segment length as usize"))?;
+        if offset.checked_add(len).is_none_or(|end| end > self.span) {
+            return Err(MapError::SpanOverflow("segment past span"));
         }
-        .map_err(MapError::Os)
+        Ok((unsafe { self.base.as_ptr().add(offset) }.cast(), len))
     }
 
     pub fn apply_relro(&self, relro: &RelroSegment, page_size: u64) -> Result<(), MapError> {
@@ -734,7 +821,9 @@ mod tests {
     use super::*;
     use crate::loader::elf::tests::{host_library, put_phdr, ProgramHeader};
     use crate::loader::elf::{ElfImage, PF_R, PF_W, PF_X};
+    use crate::loader::link::tests::file_holding;
 
+    const FIXTURE_FILE: &str = "elf-fixture";
     const PAGE: u64 = 0x1000;
     const PH_OFF: usize = 0x40;
     const DYN_OFF: u64 = 0x200;
@@ -915,6 +1004,15 @@ mod tests {
         buf
     }
 
+    fn map_from_file(
+        img: &ElfImage<'_>,
+        bytes: &[u8],
+        page_size: u64,
+    ) -> Result<(MappedObject, MapStats), MapError> {
+        let file = file_holding(FIXTURE_FILE, bytes);
+        MappedObject::map_and_relocate(img, &file, bytes, page_size)
+    }
+
     fn read_word(obj: &mut MappedObject, vaddr: u64) -> u64 {
         let bytes = unsafe { obj.image_bytes() };
         let off = vaddr as usize;
@@ -927,8 +1025,7 @@ mod tests {
         let img = ElfImage::parse(&buf).expect("fixture parses");
         assert_eq!(img.loads.len(), 2);
 
-        let (mut obj, stats) =
-            MappedObject::map_and_relocate(&img, &buf, PAGE).expect("map+relocate");
+        let (mut obj, stats) = map_from_file(&img, &buf, PAGE).expect("map+relocate");
         assert_eq!(stats.segments_mapped, 2);
 
         assert_eq!(read_word(&mut obj, TEXT_MARK_OFF as u64), TEXT_MARK);
@@ -942,7 +1039,7 @@ mod tests {
     fn relative_reloc_rewrites_target_with_base() {
         let buf = build_two_segment_fixture();
         let img = ElfImage::parse(&buf).unwrap();
-        let (mut obj, stats) = MappedObject::map_and_relocate(&img, &buf, PAGE).unwrap();
+        let (mut obj, stats) = map_from_file(&img, &buf, PAGE).unwrap();
 
         assert_eq!(stats.relative_applied, 1);
         let base = obj.load_base();
@@ -961,7 +1058,7 @@ mod tests {
     fn relr_reloc_adds_base_to_seeded_word() {
         let buf = build_two_segment_fixture();
         let img = ElfImage::parse(&buf).unwrap();
-        let (mut obj, stats) = MappedObject::map_and_relocate(&img, &buf, PAGE).unwrap();
+        let (mut obj, stats) = map_from_file(&img, &buf, PAGE).unwrap();
 
         assert_eq!(stats.relr_applied, 1);
         let base = obj.load_base();
@@ -978,7 +1075,7 @@ mod tests {
         assert_ne!(img.loads[0].flags, img.loads[1].flags);
         assert_eq!(img.loads[1].vaddr - img.loads[0].vaddr, 0x1000);
 
-        let err = MappedObject::map_and_relocate(&img, &buf, 0x4000)
+        let err = map_from_file(&img, &buf, 0x4000)
             .err()
             .expect("RX and RW segments in one 16 KiB page must not map");
         assert!(
@@ -998,14 +1095,14 @@ mod tests {
              16 KiB page of this kernel"
         );
 
-        MappedObject::map_and_relocate(&img, &buf, PAGE).expect("4 KiB pages keep them apart");
+        map_from_file(&img, &buf, PAGE).expect("4 KiB pages keep them apart");
     }
 
     #[test]
     fn page_rounding_span_is_correct() {
         let buf = build_two_segment_fixture();
         let img = ElfImage::parse(&buf).unwrap();
-        let (obj, _) = MappedObject::map_and_relocate(&img, &buf, PAGE).unwrap();
+        let (obj, _) = map_from_file(&img, &buf, PAGE).unwrap();
         assert_eq!(obj.span(), 0x2000);
     }
 
@@ -1022,7 +1119,7 @@ mod tests {
         put_u16(&mut buf, 56, 0);
         let img = ElfImage::parse(&buf).unwrap();
         assert!(matches!(
-            MappedObject::map_and_relocate(&img, &buf, PAGE),
+            map_from_file(&img, &buf, PAGE),
             Err(MapError::NoLoadSegments)
         ));
     }
@@ -1032,7 +1129,7 @@ mod tests {
         let buf = build_two_segment_fixture();
         let img = ElfImage::parse(&buf).unwrap();
         for _ in 0..256 {
-            let (obj, _) = MappedObject::map_and_relocate(&img, &buf, PAGE).unwrap();
+            let (obj, _) = map_from_file(&img, &buf, PAGE).unwrap();
             assert_eq!(obj.span(), 0x2000);
             drop(obj);
         }
@@ -1047,8 +1144,7 @@ mod tests {
         assert_eq!(relro.vaddr, 0x1000);
         assert_eq!(relro.mem_size, PAGE);
 
-        let (mut obj, stats) =
-            MappedObject::map_and_relocate(&img, &buf, PAGE).expect("map+base-relocate");
+        let (mut obj, stats) = map_from_file(&img, &buf, PAGE).expect("map+base-relocate");
         assert_eq!(stats.relative_applied, 1);
         let base = obj.load_base();
 
@@ -1059,7 +1155,12 @@ mod tests {
         assert_eq!(read_word(&mut obj, RELR_TARGET), RELR_SEED + base);
     }
 
-    fn page_permissions(addr: u64) -> String {
+    struct Mapping {
+        permissions: String,
+        file: Option<String>,
+    }
+
+    fn mapping_at(addr: u64) -> Mapping {
         let maps = std::fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
         maps.lines()
             .find_map(|line| {
@@ -1067,10 +1168,87 @@ mod tests {
                 let (start, end) = fields.next()?.split_once('-')?;
                 let start = u64::from_str_radix(start, 16).ok()?;
                 let end = u64::from_str_radix(end, 16).ok()?;
-                let perms = fields.next()?;
-                (start..end).contains(&addr).then(|| perms[..3].to_owned())
+                (start..end).contains(&addr).then(|| Mapping {
+                    permissions: fields.next().expect("permissions")[..3].to_owned(),
+                    file: fields.nth(3).map(str::to_owned),
+                })
             })
             .expect("address is mapped")
+    }
+
+    #[test]
+    fn code_is_mapped_from_the_library_file_and_data_is_a_private_copy() {
+        let buf = build_two_segment_fixture();
+        let img = ElfImage::parse(&buf).expect("fixture parses");
+        let (mut obj, _) = map_from_file(&img, &buf, PAGE).expect("map+relocate");
+        obj.relocate_symbols(&img, &Scope::new(), PAGE)
+            .expect("symbol relocation");
+
+        let code = mapping_at(obj.load_base());
+        assert_eq!(code.permissions, "r-x");
+        assert_eq!(code.file, Some(format!("/memfd:{FIXTURE_FILE}")));
+
+        let data = mapping_at(obj.load_base() + DATA_FILE_OFF);
+        assert_eq!(data.permissions, "rw-");
+        assert_eq!(data.file, None);
+    }
+
+    #[test]
+    fn a_read_only_segment_longer_than_its_file_bytes_ends_in_zeroes() {
+        const CODE_FILESZ: u64 = 0x800;
+        let mut buf = build_two_segment_fixture();
+        put_u64(&mut buf, PH_OFF + 32, CODE_FILESZ);
+        buf[CODE_FILESZ as usize..DATA_FILE_OFF as usize].fill(0xcc);
+        let img = ElfImage::parse(&buf).expect("fixture parses");
+        let (mut obj, _) = map_from_file(&img, &buf, PAGE).expect("map+relocate");
+
+        assert_eq!(read_word(&mut obj, TEXT_MARK_OFF as u64), TEXT_MARK);
+        assert_eq!(read_word(&mut obj, CODE_FILESZ), 0);
+    }
+
+    #[test]
+    fn only_code_that_lines_up_with_the_file_is_gathered_into_huge_pages() {
+        let huge_page = HUGE_PAGE_BYTES as u64;
+        let code = LoadSegment {
+            file_offset: huge_page + PAGE,
+            vaddr: PAGE,
+            file_size: huge_page,
+            mem_size: huge_page,
+            flags: PF_R | PF_X,
+            align: PAGE,
+        };
+        assert!(code_fits_huge_pages(&code, PAGE));
+
+        let shifted = LoadSegment {
+            file_offset: huge_page + 2 * PAGE,
+            ..code
+        };
+        let short = LoadSegment {
+            file_size: huge_page - PAGE,
+            mem_size: huge_page - PAGE,
+            ..code
+        };
+        let constants = LoadSegment {
+            flags: PF_R,
+            ..code
+        };
+        for segment in [shifted, short, constants] {
+            assert!(!code_fits_huge_pages(&segment, PAGE), "{segment:?}");
+        }
+    }
+
+    #[test]
+    fn a_library_of_a_huge_page_or_more_starts_on_a_huge_page_boundary() {
+        let mut buf = build_two_segment_fixture();
+        put_u64(&mut buf, PH_OFF + PHDR_SIZE + 40, HUGE_PAGE_BYTES as u64);
+        let img = ElfImage::parse(&buf).expect("fixture parses");
+        let objects: Vec<MappedObject> = (0..4)
+            .map(|_| map_from_file(&img, &buf, PAGE).expect("map+relocate").0)
+            .collect();
+        for obj in &objects {
+            assert_eq!(obj.load_base() % HUGE_PAGE_BYTES as u64, 0);
+            assert_eq!(obj.span(), HUGE_PAGE_BYTES + DATA_FILE_OFF as usize);
+        }
     }
 
     #[test]
@@ -1078,18 +1256,18 @@ mod tests {
         let buf = build_relro_fixture();
         let img = ElfImage::parse(&buf).expect("relro fixture parses");
         let relro = img.relro.expect("fixture declares PT_GNU_RELRO");
-        let (mut obj, _) = MappedObject::map_and_relocate(&img, &buf, PAGE).expect("map");
+        let (mut obj, _) = map_from_file(&img, &buf, PAGE).expect("map");
         obj.apply_relro(&relro, PAGE).expect("apply_relro");
         let relro_page = obj.load_base() + relro.vaddr;
-        assert_eq!(page_permissions(relro_page), "r--");
+        assert_eq!(mapping_at(relro_page).permissions, "r--");
 
         obj.relocate_symbols_partial(&img, &Scope::new(), PAGE)
             .expect("partial symbol relocation");
-        assert_eq!(page_permissions(relro_page), "r--");
+        assert_eq!(mapping_at(relro_page).permissions, "r--");
 
         obj.relocate_symbols(&img, &Scope::new(), PAGE)
             .expect("symbol relocation");
-        assert_eq!(page_permissions(relro_page), "r--");
+        assert_eq!(mapping_at(relro_page).permissions, "r--");
     }
 
     fn fixture_with_relocation_type(r_type: u32) -> Vec<u8> {
@@ -1140,7 +1318,7 @@ mod tests {
         for &r_type in relocation_types_no_symbol_pass_applies() {
             let buf = fixture_with_relocation_type(r_type);
             let img = ElfImage::parse(&buf).expect("fixture parses");
-            let (mut obj, stats) = MappedObject::map_and_relocate(&img, &buf, PAGE).expect("map");
+            let (mut obj, stats) = map_from_file(&img, &buf, PAGE).expect("map");
             assert_eq!(stats.skipped_by_type, 1);
 
             let err = obj
@@ -1174,7 +1352,7 @@ mod tests {
         for (r_type, kind) in unsupported {
             let buf = fixture_with_relocation_type(r_type);
             let img = ElfImage::parse(&buf).expect("fixture parses");
-            let (mut obj, _) = MappedObject::map_and_relocate(&img, &buf, PAGE).expect("map");
+            let (mut obj, _) = map_from_file(&img, &buf, PAGE).expect("map");
 
             let symbols = obj
                 .relocate_symbols(&img, &Scope::new(), PAGE)
@@ -1201,7 +1379,7 @@ mod tests {
     fn partial_symbol_relocation_accepts_none_relocations() {
         let buf = fixture_with_relocation_type(RelocKind::None.encode(Abi::HOST));
         let img = ElfImage::parse(&buf).expect("fixture parses");
-        let (mut obj, _) = MappedObject::map_and_relocate(&img, &buf, PAGE).expect("map");
+        let (mut obj, _) = map_from_file(&img, &buf, PAGE).expect("map");
 
         obj.relocate_symbols_partial(&img, &Scope::new(), PAGE)
             .expect("a NONE relocation is a no-op");
@@ -1221,7 +1399,7 @@ mod tests {
         put_dyn(&mut buf, DT_NULL_SLOT + 2, DT_NULL, 0);
         let img = ElfImage::parse(&buf).expect("fixture parses");
 
-        let err = MappedObject::map_and_relocate(&img, &buf, PAGE)
+        let err = map_from_file(&img, &buf, PAGE)
             .err()
             .expect("a bad APS2 stream must fail the load");
         assert!(
@@ -1239,7 +1417,7 @@ mod tests {
         let mut buf = build_two_segment_fixture();
         put_dyn(&mut buf, 3, DT_RELR, 0x9000);
         let img = ElfImage::parse(&buf).expect("fixture parses");
-        let err = MappedObject::map_and_relocate(&img, &buf, PAGE)
+        let err = map_from_file(&img, &buf, PAGE)
             .err()
             .expect("an unmapped DT_RELR must fail the load");
         assert!(matches!(
@@ -1276,8 +1454,7 @@ mod tests {
         let img = ElfImage::parse(&buf).expect("shifted fixture parses");
         assert_eq!(img.loads[0].vaddr, SHIFT);
 
-        let (mut obj, stats) =
-            MappedObject::map_and_relocate(&img, &buf, PAGE).expect("map+relocate");
+        let (mut obj, stats) = map_from_file(&img, &buf, PAGE).expect("map+relocate");
         assert_eq!((stats.relative_applied, stats.relr_applied), (1, 1));
         obj.relocate_symbols(&img, &Scope::new(), PAGE)
             .expect("symbol relocation");
@@ -1298,7 +1475,7 @@ mod tests {
     fn apply_relro_subpage_region_is_a_clean_noop() {
         let buf = build_two_segment_fixture();
         let img = ElfImage::parse(&buf).unwrap();
-        let (obj, _) = MappedObject::map_and_relocate(&img, &buf, PAGE).unwrap();
+        let (obj, _) = map_from_file(&img, &buf, PAGE).unwrap();
 
         let tiny = RelroSegment {
             vaddr: 0x1000,
@@ -1328,8 +1505,8 @@ mod tests {
         let img = ElfImage::parse(&bytes).unwrap_or_else(|e| panic!("parse {path}: {e}"));
         let page = host_page_size();
 
-        let (mut obj, stats) = MappedObject::map_and_relocate(&img, &bytes, page)
-            .unwrap_or_else(|e| panic!("map {path}: {e}"));
+        let (mut obj, stats) =
+            map_from_file(&img, &bytes, page).unwrap_or_else(|e| panic!("map {path}: {e}"));
 
         let base = obj.load_base();
         let span = obj.span() as u64;
@@ -1389,7 +1566,7 @@ mod tests {
 
         let (mut obj, sym_stats) = {
             let (obj, map_stats) =
-                MappedObject::map_and_relocate(&img, &bytes, page).expect("map+base-relocate libm");
+                map_from_file(&img, &bytes, page).expect("map+base-relocate libm");
             let base = obj.load_base();
 
             let mut scope = Scope::new();
@@ -1553,8 +1730,8 @@ mod tests {
         let libm_img =
             ElfImage::parse(&libm_bytes).unwrap_or_else(|e| panic!("parse {libm_path}: {e}"));
 
-        let (mut obj, map_stats) = MappedObject::map_and_relocate(&libm_img, &libm_bytes, page)
-            .expect("map+base-relocate libm");
+        let (mut obj, map_stats) =
+            map_from_file(&libm_img, &libm_bytes, page).expect("map+base-relocate libm");
         let base = obj.load_base();
 
         let mut scope = Scope::new();
@@ -1643,7 +1820,7 @@ mod tests {
         let buf = build_load0_filesz_overrun_fixture(0x1800);
         let img = ElfImage::parse(&buf).expect("fixture still parses (header/phdr valid)");
         assert!(img.loads[0].file_size > img.loads[0].mem_size);
-        match MappedObject::map_and_relocate(&img, &buf, PAGE) {
+        match map_from_file(&img, &buf, PAGE) {
             Err(MapError::FileSizeExceedsMemSize(fz, mz)) => {
                 assert_eq!(fz, 0x1800);
                 assert_eq!(mz, PAGE);
@@ -1658,7 +1835,7 @@ mod tests {
         let buf = build_load0_filesz_overrun_fixture(PAGE + 1);
         let img = ElfImage::parse(&buf).unwrap();
         assert!(matches!(
-            MappedObject::map_and_relocate(&img, &buf, PAGE),
+            map_from_file(&img, &buf, PAGE),
             Err(MapError::FileSizeExceedsMemSize(_, _))
         ));
     }
@@ -1667,8 +1844,7 @@ mod tests {
     fn filesz_equal_to_memsz_still_maps() {
         let buf = build_load0_filesz_overrun_fixture(PAGE);
         let img = ElfImage::parse(&buf).unwrap();
-        let (obj, stats) =
-            MappedObject::map_and_relocate(&img, &buf, PAGE).expect("filesz==memsz is legal");
+        let (obj, stats) = map_from_file(&img, &buf, PAGE).expect("filesz==memsz is legal");
         assert_eq!(stats.segments_mapped, 2);
         assert_eq!(obj.span(), 0x2000);
     }
@@ -1682,7 +1858,7 @@ mod tests {
         put_u64(&mut buf, ph1 + 40, 0x1000);
         let img = ElfImage::parse(&buf).unwrap();
         assert!(matches!(
-            MappedObject::map_and_relocate(&img, &buf, PAGE),
+            map_from_file(&img, &buf, PAGE),
             Err(MapError::SpanOverflow(_))
         ));
     }
@@ -1695,7 +1871,7 @@ mod tests {
         put_u64(&mut buf, ph1 + 32, 0);
         put_u64(&mut buf, ph1 + 40, 1u64 << 62);
         let img = ElfImage::parse(&buf).unwrap();
-        match MappedObject::map_and_relocate(&img, &buf, PAGE) {
+        match map_from_file(&img, &buf, PAGE) {
             Err(MapError::SpanOverflow(_)) | Err(MapError::Os(_)) => {}
             Err(other) => panic!("absurd span must refuse with a span/os error, got {other}"),
             Ok(_) => panic!("absurd span must refuse, mapping unexpectedly succeeded"),
@@ -1711,7 +1887,7 @@ mod tests {
         put_u64(&mut buf, ph1 + 40, 0x4000);
         let img = ElfImage::parse(&buf).unwrap();
         assert!(matches!(
-            MappedObject::map_and_relocate(&img, &buf, PAGE),
+            map_from_file(&img, &buf, PAGE),
             Err(MapError::SegmentOutOfFile(_))
         ));
     }

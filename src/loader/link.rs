@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -455,10 +456,12 @@ impl Linker {
         pending: &PendingLoad,
         page: u64,
     ) -> Result<(LoadedObject, Vec<String>), LinkError> {
-        let bytes = MappedFile::open(&pending.path).map_err(|e| LinkError::Io {
+        let unreadable = |error: std::io::Error| LinkError::Io {
             path: pending.path.clone(),
-            error: e.to_string(),
-        })?;
+            error: error.to_string(),
+        };
+        let file = File::open(&pending.path).map_err(unreadable)?;
+        let bytes = MappedFile::whole(&file).map_err(unreadable)?;
 
         let ident = pending.requested.clone().unwrap_or_else(|| {
             pending
@@ -494,8 +497,8 @@ impl Linker {
             error,
         })?;
 
-        let (mapped, map_stats) =
-            MappedObject::map_and_relocate(&img, &bytes, page).map_err(|error| LinkError::Map {
+        let (mapped, map_stats) = MappedObject::map_and_relocate(&img, &file, &bytes, page)
+            .map_err(|error| LinkError::Map {
                 object: soname.clone(),
                 error,
             })?;
@@ -862,6 +865,15 @@ pub(crate) mod tests {
             &[(DT_INIT_ARRAY, 2 * IMG_SIZE as u64), (DT_INIT_ARRAYSZ, 8)],
         );
         buf
+    }
+
+    pub(crate) fn file_holding(name: &str, bytes: &[u8]) -> File {
+        let fd = rustix::fs::memfd_create(name, rustix::fs::MemfdFlags::CLOEXEC)
+            .unwrap_or_else(|e| panic!("create a memfd for {name}: {e}"));
+        let mut file = File::from(fd);
+        file.write_all(bytes)
+            .unwrap_or_else(|e| panic!("stage {name} in a memfd: {e}"));
+        file
     }
 
     pub(crate) fn write_so(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
@@ -1289,19 +1301,14 @@ pub(crate) mod tests {
             .map(|paths| paths.native_libs().to_path_buf())
     }
 
-    fn staged_apk_library(apk: &mut crate::apk::Apk, filename: &str) -> (std::fs::File, PathBuf) {
+    fn staged_apk_library(apk: &mut crate::apk::Apk, filename: &str) -> (File, PathBuf) {
         use std::os::fd::AsRawFd;
 
         let entry = format!("lib/{}/{filename}", crate::abi::Abi::HOST.android_name());
         let bytes = apk
             .read_entry(&entry)
             .unwrap_or_else(|e| panic!("read {entry} from APK: {e}"));
-        let fd = rustix::fs::memfd_create(filename, rustix::fs::MemfdFlags::CLOEXEC)
-            .unwrap_or_else(|e| panic!("create a memfd for {filename}: {e}"));
-        let mut staged = std::fs::File::from(fd);
-        staged
-            .write_all(&bytes)
-            .unwrap_or_else(|e| panic!("stage {filename} in a memfd: {e}"));
+        let staged = file_holding(filename, &bytes);
         let path = PathBuf::from(format!("/proc/self/fd/{}", staged.as_raw_fd()));
         (staged, path)
     }
@@ -2056,7 +2063,8 @@ pub(crate) mod tests {
                 );
             }
 
-            let (mut mapped, map_stats) = MappedObject::map_and_relocate(&img, &bytes, page)
+            let file = file_holding(filename, &bytes);
+            let (mut mapped, map_stats) = MappedObject::map_and_relocate(&img, &file, &bytes, page)
                 .unwrap_or_else(|e| panic!("map {filename}: {e}"));
             let sym_stats = mapped
                 .relocate_symbols(&img, &scope, page)
