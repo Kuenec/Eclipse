@@ -52,7 +52,7 @@ fn split_overload(body: &str) -> (&str, Option<&str>) {
         if b[i] == b'_' {
             match b.get(i + 1) {
                 Some(b'0') => i += 6,
-                Some(b'1' | b'2' | b'3') => i += 2,
+                Some(b'1'..=b'3') => i += 2,
 
                 Some(b'_') => return (&body[..i], Some(&body[i + 2..])),
 
