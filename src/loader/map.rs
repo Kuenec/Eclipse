@@ -193,39 +193,38 @@ fn code_fits_huge_pages(seg: &LoadSegment, page: u64) -> bool {
         && seg.vaddr % huge_page == seg.file_offset % huge_page
 }
 
-fn reserve_span(span: usize, page: u64) -> Result<NonNull<u8>, MapError> {
-    let page = usize::try_from(page).map_err(|_| MapError::SpanOverflow("page as usize"))?;
-    let alignment = if span >= HUGE_PAGE_BYTES {
-        HUGE_PAGE_BYTES
-    } else {
-        page
-    };
-    let padding = alignment - page;
-    let reserved = span
-        .checked_add(padding)
-        .ok_or(MapError::SpanOverflow("span + alignment"))?;
-    let start = unsafe {
+fn reserve(len: usize) -> Result<*mut u8, MapError> {
+    unsafe {
         mmap_anonymous(
             std::ptr::null_mut(),
-            reserved,
+            len,
             ProtFlags::empty(),
             MapFlags::PRIVATE,
         )
     }
-    .map_err(MapError::Os)?
-    .cast::<u8>();
-    let before = start.align_offset(alignment);
-    let after = padding - before;
-    unsafe {
-        let base = start.add(before);
-        if before > 0 {
-            munmap(start.cast(), before).map_err(MapError::Os)?;
+    .map(<*mut c_void>::cast)
+    .map_err(MapError::Os)
+}
+
+fn reserve_span(span: usize) -> Result<NonNull<u8>, MapError> {
+    let base = if span < HUGE_PAGE_BYTES {
+        reserve(span)?
+    } else {
+        let padded = span
+            .checked_add(HUGE_PAGE_BYTES)
+            .ok_or(MapError::SpanOverflow("span + huge page"))?;
+        let start = reserve(padded)?;
+        let before = start.align_offset(HUGE_PAGE_BYTES);
+        unsafe {
+            let base = start.add(before);
+            if before > 0 {
+                munmap(start.cast(), before).map_err(MapError::Os)?;
+            }
+            munmap(base.add(span).cast(), HUGE_PAGE_BYTES - before).map_err(MapError::Os)?;
+            base
         }
-        if after > 0 {
-            munmap(base.add(span).cast(), after).map_err(MapError::Os)?;
-        }
-        NonNull::new(base).ok_or(MapError::Os(rustix::io::Errno::NOMEM))
-    }
+    };
+    NonNull::new(base).ok_or(MapError::Os(rustix::io::Errno::NOMEM))
 }
 
 fn prot_of(flags: u32) -> ProtFlags {
@@ -283,7 +282,7 @@ impl MappedObject {
             return Err(MapError::NoLoadSegments);
         }
 
-        let base = reserve_span(span, page_size)?;
+        let base = reserve_span(span)?;
         let load_base = base.as_ptr() as u64;
 
         let mut obj = MappedObject {
