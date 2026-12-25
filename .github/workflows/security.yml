@@ -20,36 +20,27 @@ jobs:
     name: RustSec audit
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    permissions:
-      checks: write
-      contents: read
-      issues: write
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
 
+      - name: Install cargo-audit
+        uses: rustsec/actions/cargo-audit-install@1d0b89e904527e962e0423d2add11ea2208817bc
+
       - name: Audit runtime dependencies
-        uses: rustsec/audit-check@858dc40f52ca2b8570b7a997c1c4e35c6fc9a432
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo audit
 
       - name: Audit WebView helper dependencies
-        uses: rustsec/audit-check@858dc40f52ca2b8570b7a997c1c4e35c6fc9a432
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          working-directory: crates/eclipse-webview
+        run: cargo audit
+        working-directory: crates/eclipse-webview
 
       - name: Audit settings app dependencies
-        uses: rustsec/audit-check@858dc40f52ca2b8570b7a997c1c4e35c6fc9a432
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          working-directory: crates/eclipse-settings
+        run: cargo audit
+        working-directory: crates/eclipse-settings
 
       - name: Audit libm shim dependencies
-        uses: rustsec/audit-check@858dc40f52ca2b8570b7a997c1c4e35c6fc9a432
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          working-directory: crates/libm-shim
+        run: cargo audit
+        working-directory: crates/libm-shim
 
   dependency-review:
     name: Dependency review
